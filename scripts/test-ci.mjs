@@ -100,6 +100,7 @@ child.stderr.on("data", (d) => process.stderr.write(`[cli] ${d}`));
 
 const pending = new Map();
 const events = [];
+const projections = [];
 let nextId = 1;
 const rl = createInterface({ input: child.stdout });
 rl.on("line", (line) => {
@@ -111,6 +112,8 @@ rl.on("line", (line) => {
     msg.error ? reject(Object.assign(new Error(msg.error.message), { code: msg.error.code })) : resolve(msg.result);
   } else if (msg.method === "session/event") {
     events.push(msg.params);
+  } else if (msg.method === "v2/projection") {
+    projections.push(msg.params);
   }
 });
 
@@ -401,6 +404,155 @@ echo '{"deny":true,"reason":"危险命令被 hook 拦截"}'
   }
   const browserStatus = await request("browser/status", {}, 30000);
   check("browser/status: playwright-core 可用", browserStatus.playwright === true, JSON.stringify(browserStatus));
+
+  /* ============ v2.0 unified protocol (CommandInbox + ProductProjection) ============ */
+
+  const waitForCond = async (fn, timeoutMs = 5000, intervalMs = 50) => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      if (fn()) return true;
+      await new Promise((r) => setTimeout(r, intervalMs));
+    }
+    return fn();
+  };
+  const lastPhaseForTopic = (topic) => {
+    let phase = null;
+    for (const f of projections) {
+      if (f?.topic !== topic) continue;
+      if (f.type === "snapshot" && f.snapshot?.phase) phase = f.snapshot.phase;
+      else if (f.type === "delta" && Array.isArray(f.ops)) {
+        for (const op of f.ops) {
+          if (op?.op === "phase" && op.phase) phase = op.phase;
+        }
+      }
+    }
+    return phase;
+  };
+
+  check("v2: initialize 暴露 unifiedProtocolVersion=2.0", info.unifiedProtocolVersion === "2.0", JSON.stringify(info));
+
+  const missingCmd = await request("commands/expand", { text: "/v2-missing-cmd-check" });
+  check("v2: commands/expand 缺失命令严格返回 null", missingCmd === null, JSON.stringify(missingCmd));
+
+  const v2Sess = await request("session/create", { workspace: ws });
+  const v2Topic = `conversation:${v2Sess.id}`;
+  projections.length = 0;
+
+  const subRes = await request("v2/subscribe", { topic: v2Topic, profile: "desktop-continuous" });
+  await waitForCond(() => projections.some((f) => f.topic === v2Topic && f.type === "snapshot"), 2000);
+  const initSnapFrame = projections.find((f) => f.topic === v2Topic && f.type === "snapshot");
+  check(
+    "v2/subscribe 返回 subscriptionId 并推送 snapshot 帧",
+    subRes.ok === true &&
+      typeof subRes.subscriptionId === "string" &&
+      subRes.mode === "snapshot" &&
+      subRes.topic === v2Topic &&
+      initSnapFrame?.protocolVersion === "2.0" &&
+      initSnapFrame?.snapshot?.sessionId === v2Sess.id &&
+      initSnapFrame?.snapshot?.phase === "idle",
+    JSON.stringify({ subRes, initSnapType: initSnapFrame?.type, phase: initSnapFrame?.snapshot?.phase })
+  );
+
+  // switchMode idempotency: accepted -> duplicate (same commandId) -> noop (new commandId, same state)
+  const modeCmdId = "ci-v2-mode-" + Date.now();
+  const modeEnv = {
+    protocolVersion: "2.0",
+    commandId: modeCmdId,
+    clientId: "ci-smoke",
+    sessionId: v2Sess.id,
+    type: "switchMode",
+    payload: { mode: "auto" },
+  };
+  const modeAck1 = await request("v2/command", modeEnv);
+  const modeAck2 = await request("v2/command", modeEnv);
+  const modeAck3 = await request("v2/command", { ...modeEnv, commandId: modeCmdId + "-noop" });
+  check(
+    "v2/command switchMode 幂等与 duplicate/noop ACK",
+    modeAck1.type === "ack" &&
+      modeAck1.status === "accepted" &&
+      modeAck2.type === "ack" &&
+      modeAck2.commandId === modeCmdId &&
+      modeAck2.status === "duplicate" &&
+      modeAck3.type === "ack" &&
+      modeAck3.status === "noop",
+    JSON.stringify({ modeAck1, modeAck2, modeAck3 })
+  );
+
+  const snapAfterMode = await request("v2/snapshot", { topic: v2Topic });
+  check(
+    "v2/snapshot 返回最新投影 (mode=auto, phase=idle)",
+    snapAfterMode.type === "snapshot" &&
+      snapAfterMode.topic === v2Topic &&
+      snapAfterMode.snapshot?.mode === "auto" &&
+      snapAfterMode.snapshot?.phase === "idle",
+    JSON.stringify({ mode: snapAfterMode.snapshot?.mode, phase: snapAfterMode.snapshot?.phase })
+  );
+
+  // sendText idempotency + running/idle(or error) state consistency
+  const sendCmdId = "ci-v2-send-" + Date.now();
+  const sendEnv = {
+    protocolVersion: "2.0",
+    commandId: sendCmdId,
+    clientId: "ci-smoke",
+    sessionId: v2Sess.id,
+    type: "sendText",
+    payload: { text: "v2 smoke ping" },
+  };
+  const sendAck1 = await request("v2/command", sendEnv);
+  const sendAck2 = await request("v2/command", sendEnv);
+  check(
+    "v2/command sendText 幂等与 duplicate ACK",
+    sendAck1.type === "ack" &&
+      sendAck1.status === "accepted" &&
+      sendAck2.type === "ack" &&
+      sendAck2.commandId === sendCmdId &&
+      sendAck2.status === "duplicate",
+    JSON.stringify({ sendAck1, sendAck2 })
+  );
+
+  const sawRunning = await waitForCond(
+    () => projections.some((f) =>
+      f.topic === v2Topic &&
+      f.type === "delta" &&
+      Array.isArray(f.ops) &&
+      f.ops.some((op) => op?.op === "phase" && op.phase === "running")
+    ),
+    2000
+  );
+  let settled = await waitForCond(() => {
+    const p = lastPhaseForTopic(v2Topic);
+    return p === "idle" || p === "error";
+  }, 15000, 100);
+  if (!settled) {
+    await request("v2/command", {
+      protocolVersion: "2.0",
+      commandId: "ci-v2-stop-" + Date.now(),
+      clientId: "ci-smoke",
+      sessionId: v2Sess.id,
+      type: "stop",
+      payload: {},
+    }).catch(() => {});
+    settled = await waitForCond(() => {
+      const p = lastPhaseForTopic(v2Topic);
+      return p === "idle" || p === "error";
+    }, 5000, 100);
+  }
+  const streamedPhase = lastPhaseForTopic(v2Topic);
+  const finalSnap = await request("v2/snapshot", { topic: v2Topic });
+  check(
+    "v2 running → idle/error 状态与 v2/snapshot 一致",
+    sawRunning &&
+      (settled
+        ? (finalSnap.snapshot?.phase === streamedPhase &&
+           (streamedPhase === "idle" || streamedPhase === "error") &&
+           finalSnap.snapshot?.mode === "auto")
+        : finalSnap.snapshot?.phase === streamedPhase),
+    JSON.stringify({ sawRunning, settled, streamedPhase, snapPhase: finalSnap.snapshot?.phase, mode: finalSnap.snapshot?.mode })
+  );
+
+  const unsubRes = await request("v2/unsubscribe", { topic: v2Topic, subscriptionId: subRes.subscriptionId });
+  check("v2/unsubscribe 移除订阅", unsubRes.ok === true && unsubRes.removed === 1, JSON.stringify(unsubRes));
+  await request("session/delete", { sessionId: v2Sess.id });
 
   console.log(`\n== CI 结果: ${passed} 通过, ${failed} 失败 ==`);
   if (failed) {
