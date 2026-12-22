@@ -148,7 +148,7 @@ export class RuntimeHandle {
   sendCommand<T = unknown>(envelope: CommandEnvelope, opts?: RpcRequestOptions): Promise<T>;
   subscribe<T = unknown>(params: SubscribeParams, opts?: RpcRequestOptions): Promise<T>;
   unsubscribe<T = unknown>(params: { topic: string; subscriptionId?: string }, opts?: RpcRequestOptions): Promise<T>;
-  snapshot<T = unknown>(sessionId: string, opts?: RpcRequestOptions): Promise<T>;
+  snapshot<T = unknown>(sessionIdOrTopic: string, opts?: RpcRequestOptions): Promise<T>;
   shutdown(): Promise<void>;
   stop(): Promise<void>;
 }

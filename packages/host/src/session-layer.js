@@ -252,13 +252,14 @@ class SessionDataLayer {
     }, delay);
   }
 
-  _runResync(state) {
+  _runResync(state, { isReconnect = false } = {}) {
     if (this._disposed || !state.active) return Promise.resolve();
     if (state.resyncInFlight) {
       state.resyncQueued = true;
       return state.resyncInFlight;
     }
 
+    const prevSubId = state.subscriptionId;
     // Omit baseSeq / baseLogEpoch to request a full snapshot for guaranteed convergence.
     const params = {
       topic: state.topic,
@@ -270,6 +271,20 @@ class SessionDataLayer {
       .then((res) => {
         if (!this._disposed && state.active) {
           this._applySubscribeResponse(state.topic, res);
+          const nextSubId = state.subscriptionId;
+          if (
+            !isReconnect &&
+            prevSubId &&
+            nextSubId &&
+            nextSubId !== prevSubId &&
+            this.handle &&
+            this.handle.isReady &&
+            typeof this.handle.unsubscribe === "function"
+          ) {
+            Promise.resolve(
+              this.handle.unsubscribe({ topic: state.topic, subscriptionId: prevSubId })
+            ).catch(() => {});
+          }
         }
       })
       .catch((err) => {
@@ -303,7 +318,7 @@ class SessionDataLayer {
         clearTimeout(state.resyncTimer);
         state.resyncTimer = null;
       }
-      this._runResync(state);
+      this._runResync(state, { isReconnect: true });
     }
   }
 

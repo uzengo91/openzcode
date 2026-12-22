@@ -171,10 +171,14 @@ function handle(msg) {
     return;
   }
   if (method === "v2/snapshot") {
+    if (!params || typeof params.topic !== "string" || !params.topic.trim()) {
+      send({ jsonrpc: "2.0", id, error: { code: -32602, message: "topic must be a non-empty string" } });
+      return;
+    }
     send({
       jsonrpc: "2.0",
       id,
-      result: { sessionId: params && params.sessionId, phase: "idle", seq: 0, logEpoch: 0, revision: 0 },
+      result: { topic: params.topic, phase: "idle", seq: 0, logEpoch: 0, revision: 0 },
     });
     return;
   }
@@ -397,7 +401,10 @@ test("RuntimeHandle: single initialize, workspace mkdir, ELECTRON_RUN_AS_NODE, n
       assert.equal(ack.commandId, "cmd_1");
 
       const snap = await handle.snapshot("s1");
-      assert.equal(snap.sessionId, "s1");
+      assert.equal(snap.topic, TOPICS.conversationTopic("s1"));
+      const indexTopic = TOPICS.sessionsIndexTopic(ws);
+      const indexSnap = await handle.snapshot(indexTopic);
+      assert.equal(indexSnap.topic, indexTopic);
 
       await handle.unsubscribe({ topic: TOPICS.conversationTopic("s1") });
     } finally {
@@ -687,6 +694,7 @@ test("SessionDataLayer: snapshot -> deltas -> stale drop -> debounced gap resync
   handle.setSubscribeHandler(async (params) => {
     if (handle.subscribes.length === 1) {
       return {
+        subscriptionId: "sub_init_1",
         frame: createSnapshotFrame({ topic: params.topic, logEpoch: 1, seq: 1, revision: 1, snapshot: snap0 }),
       };
     }
@@ -752,12 +760,13 @@ test("SessionDataLayer: snapshot -> deltas -> stale drop -> debounced gap resync
   assert.equal(events.length, countBeforeStale);
   assert.equal(layer.getSnapshot("sess-1").liveText, "Hello world");
 
-  // Seq gap burst debounces into ONE resubscribe without baseSeq/baseLogEpoch
+  // Seq gap burst debounces into ONE resubscribe without baseSeq/baseLogEpoch and unsubscribes prevSubId
   const subsBeforeGap = handle.subscribes.length;
   handle.setSubscribeHandler(async (params) => {
     const converged = createEmptySnapshot({ sessionId: "sess-1", workspaceScope: "/tmp/ws" });
     converged.liveText = "converged-seq-6";
     return {
+      subscriptionId: "sub_gap_2",
       frame: createSnapshotFrame({
         topic: params.topic,
         logEpoch: 1,
@@ -784,13 +793,15 @@ test("SessionDataLayer: snapshot -> deltas -> stale drop -> debounced gap resync
   assert.equal("baseLogEpoch" in handle.subscribes.at(-1), false);
   assert.equal(layer.getSnapshot("sess-1").liveText, "converged-seq-6");
   assert.equal(events.some((e) => e.status === "need_resync"), true);
+  assert.deepEqual(handle.unsubscribes, [{ topic, subscriptionId: "sub_init_1" }]);
 
-  // logEpoch jump triggers resync and converges to epoch 2
+  // logEpoch jump triggers resync, converges to epoch 2, and unsubscribes sub_gap_2
   const subsBeforeEpoch = handle.subscribes.length;
   handle.setSubscribeHandler(async (params) => {
     const epochSnap = createEmptySnapshot({ sessionId: "sess-1", workspaceScope: "/tmp/ws" });
     epochSnap.liveText = "epoch-2";
     return {
+      subscriptionId: "sub_epoch_3",
       frame: createSnapshotFrame({
         topic: params.topic,
         logEpoch: 2,
@@ -809,8 +820,12 @@ test("SessionDataLayer: snapshot -> deltas -> stale drop -> debounced gap resync
   });
   assert.equal(handle.subscribes.length, subsBeforeEpoch + 1);
   assert.equal(layer.getSnapshot("sess-1").liveText, "epoch-2");
+  assert.deepEqual(handle.unsubscribes, [
+    { topic, subscriptionId: "sub_init_1" },
+    { topic, subscriptionId: "sub_gap_2" },
+  ]);
 
-  // Reconnect triggers immediate resync for active subscriptions
+  // Reconnect triggers immediate resync for active subscriptions (does NOT unsubscribe stale server sub_epoch_3)
   const subsBeforeReconnect = handle.subscribes.length;
   handle.setSubscribeHandler(async (params) => {
     const reconnectedSnap = createEmptySnapshot({ sessionId: "sess-1", workspaceScope: "/tmp/ws" });
@@ -833,6 +848,7 @@ test("SessionDataLayer: snapshot -> deltas -> stale drop -> debounced gap resync
   });
   assert.equal(handle.subscribes.length, subsBeforeReconnect + 1);
   assert.equal("baseSeq" in handle.subscribes.at(-1), false);
+  assert.equal(handle.unsubscribes.length, 2);
 
   // sendCommand auto-populates clientId/commandId and reuses commandId on retries
   let attempts = 0;
@@ -854,8 +870,8 @@ test("SessionDataLayer: snapshot -> deltas -> stale drop -> debounced gap resync
   assert.equal(ack.commandId, handle.commands[0].commandId);
 
   await layer.unsubscribe(topic);
-  assert.equal(handle.unsubscribes.length, 1);
-  assert.deepEqual(handle.unsubscribes[0], { topic, subscriptionId: "sub_reconnect_1" });
+  assert.equal(handle.unsubscribes.length, 3);
+  assert.deepEqual(handle.unsubscribes.at(-1), { topic, subscriptionId: "sub_reconnect_1" });
   layer.dispose();
 });
 

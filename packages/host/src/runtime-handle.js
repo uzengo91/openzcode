@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const {
   UNIFIED_PROTOCOL_VERSION,
+  TOPICS,
   createLocalScope,
   normalizeWorkspacePath,
   workspaceKey: computeWorkspaceKey,
@@ -641,10 +642,16 @@ class RuntimeHandle {
   }
 
   /**
-   * Fetch a full v2 session snapshot via `v2/snapshot`.
+   * Fetch a full v2 projection snapshot via `v2/snapshot`.
+   * Accepts either a full colon-delimited topic (e.g. `sessions-index:<wsKey>`) or a raw sessionId.
    */
-  snapshot(sessionId, opts = {}) {
-    return this.request("v2/snapshot", { sessionId }, opts);
+  snapshot(sessionIdOrTopic, opts = {}) {
+    if (typeof sessionIdOrTopic !== "string" || !sessionIdOrTopic.trim()) {
+      return Promise.reject(new TypeError("snapshot requires a non-empty sessionId or topic"));
+    }
+    const trimmed = sessionIdOrTopic.trim();
+    const topic = trimmed.includes(":") ? trimmed : TOPICS.conversationTopic(trimmed);
+    return this.request("v2/snapshot", { topic }, opts);
   }
 
   /**
