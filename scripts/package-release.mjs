@@ -2,11 +2,15 @@
 // Stage + zip the release bundle:
 //   openzcode-v{ver}-bundle.zip
 //   └── openzcode/
-//       ├── openzcode.cjs          single-file CLI/app-server artifact
-//       ├── bin/openzcode          POSIX launcher (node or electron-as-node)
-//       ├── bin/openzcode.cmd      Windows launcher
+//       ├── openzcode.cjs          single-file CLI/app-server artifact (@openzcode/shared inlined)
+//       ├── bin/openzcode          POSIX launcher (copied from repo bin/, mode 0755)
+//       ├── bin/openzcode.cmd      Windows launcher (copied from repo bin/)
+//       ├── shared/                @openzcode/shared runtime modules (package.json + src)
+//       ├── host/                  @openzcode/host runtime modules (package.json + src, if present)
 //       ├── app/                   Electron GUI (run: cd app && npm i && npx electron .)
-//       ├── README.md / README.en.md / LICENSE
+//       ├── examples/              user-facing extension examples
+//       ├── marketplace/           official marketplace (offline localPath installs)
+//       └── README.md / README.en.md / LICENSE
 import fs from "node:fs";
 import path from "node:path";
 import { execSync } from "node:child_process";
@@ -29,43 +33,53 @@ const cp = (src, dest) => {
   fs.copyFileSync(src, dest);
 };
 
+const copyRuntimePkg = (pkgName) => {
+  const pkgRoot = path.join(ROOT, "packages", pkgName);
+  if (!fs.existsSync(pkgRoot)) return false;
+  const destRoot = path.join(stageDir, pkgName);
+  cp(path.join(pkgRoot, "package.json"), path.join(destRoot, "package.json"));
+  const srcDir = path.join(pkgRoot, "src");
+  if (fs.existsSync(srcDir)) {
+    fs.cpSync(srcDir, path.join(destRoot, "src"), { recursive: true });
+  }
+  return true;
+};
+
 cp(path.join(ROOT, "packages/cli/dist/openzcode.cjs"), path.join(stageDir, "openzcode.cjs"));
 for (const f of ["README.md", "README.en.md", "LICENSE"]) cp(path.join(ROOT, f), path.join(stageDir, f));
 // user-facing extension examples (skills / commands / plugin)
 fs.cpSync(path.join(ROOT, "examples"), path.join(stageDir, "examples"), { recursive: true });
 // official marketplace (localPath installs work offline within the bundle)
 fs.cpSync(path.join(ROOT, "marketplace"), path.join(stageDir, "marketplace"), { recursive: true });
-// kernel binaries (V2): release/kernel/* staged by CI, or local build
-const kernelStage = path.join(ROOT, "release", "kernel");
-if (fs.existsSync(kernelStage)) {
-  fs.cpSync(kernelStage, path.join(stageDir, "kernel"), { recursive: true });
-}
-const localKernel = path.join(ROOT, "kernel/codex-rs/target/release/codex-tui");
-if (fs.existsSync(localKernel)) {
-  fs.cpSync(localKernel, path.join(stageDir, "kernel", "openzcode-local"), { recursive: false });
-}
+
+// Runtime workspace packages placed alongside app/ so relative requires
+// (../../shared and ../../host from app/host/, ../../shared from host/src/,
+// and ../../openzcode.cjs from host/src/) match the monorepo layout.
+copyRuntimePkg("shared");
+copyRuntimePkg("host");
 
 // Electron app source (renderer needs no build step)
 const appFiles = ["main.js", "preload.js", "package.json"];
 for (const f of appFiles) cp(path.join(ROOT, "packages/app", f), path.join(stageDir, "app", f));
 fs.cpSync(path.join(ROOT, "packages/app/host"), path.join(stageDir, "app", "host"), { recursive: true });
 fs.cpSync(path.join(ROOT, "packages/app/renderer"), path.join(stageDir, "app", "renderer"), { recursive: true });
-// host/ requires a jsonrpc module at ./jsonrpc.js in release layout (monorepo
-// layout resolves it from ../../cli/src instead)
-cp(path.join(ROOT, "packages/cli/src/rpc/jsonrpc.js"), path.join(stageDir, "app", "host", "jsonrpc.js"));
 
-// Launchers
-const launcher = `#!/usr/bin/env sh
-# OpenZCode CLI launcher — prefers Electron-as-Node, falls back to plain Node.
-dir="$(cd "$(dirname "$0")/.." && pwd)"
-if command -v electron >/dev/null 2>&1; then
-  ELECTRON_RUN_AS_NODE=1 exec electron "$dir/openzcode.cjs" "$@"
-fi
-exec node "$dir/openzcode.cjs" "$@"
-`;
-fs.mkdirSync(path.join(stageDir, "bin"), { recursive: true });
-fs.writeFileSync(path.join(stageDir, "bin", "openzcode"), launcher, { mode: 0o755 });
-fs.writeFileSync(path.join(stageDir, "bin", "openzcode.cmd"), `@echo off\nnode "%~dp0..\\openzcode.cjs" %*\n`);
+// Compatibility bridge for app/host/jsonrpc.js (which requires "../shared-ref"):
+// copy jsonrpc.js from CLI src and forward app/shared-ref.js to ../shared.
+const legacyJsonRpc = path.join(ROOT, "packages/cli/src/rpc/jsonrpc.js");
+if (fs.existsSync(legacyJsonRpc)) {
+  cp(legacyJsonRpc, path.join(stageDir, "app", "host", "jsonrpc.js"));
+  fs.writeFileSync(
+    path.join(stageDir, "app", "shared-ref.js"),
+    '"use strict";\n\nmodule.exports = require("../shared");\n'
+  );
+}
+
+// Launchers copied verbatim from repository bin/ (preserving POSIX executable bit)
+const binPosixDest = path.join(stageDir, "bin", "openzcode");
+cp(path.join(ROOT, "bin/openzcode"), binPosixDest);
+fs.chmodSync(binPosixDest, 0o755);
+cp(path.join(ROOT, "bin/openzcode.cmd"), path.join(stageDir, "bin", "openzcode.cmd"));
 
 execSync(`cd "${path.join(ROOT, "release")}" && zip -qr "${path.basename(outZip)}" openzcode`, { stdio: "inherit" });
 const size = fs.statSync(outZip).size;
