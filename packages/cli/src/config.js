@@ -62,7 +62,7 @@ function normalizeProvider(input) {
   if (!/^https?:\/\//.test(baseUrl)) throw new Error("baseUrl 必须以 http(s):// 开头");
   const model = String(input.model || "").trim();
   if (!model) throw new Error("必须指定模型名 (model)");
-  return {
+  const prov = {
     id: input.id || newProviderId(),
     name: String(input.name || model).trim() || model,
     protocol,
@@ -70,6 +70,10 @@ function normalizeProvider(input) {
     apiKey: String(input.apiKey || "").trim(),
     model,
   };
+  if (input.supportsReasoning !== undefined) {
+    prov.supportsReasoning = Boolean(input.supportsReasoning);
+  }
+  return prov;
 }
 
 function addProvider(input) {

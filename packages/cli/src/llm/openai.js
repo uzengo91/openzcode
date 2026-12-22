@@ -120,7 +120,12 @@ async function streamOpenAI({ provider, system, messages, tools, signal, onDelta
     stream_options: { include_usage: true },
   };
   const eff = effort !== undefined && effort !== null ? normalizeEffort(effort) : null;
-  if (eff && provider.supportsReasoning !== false && !(thinking && thinking.type === "disabled")) {
+  const shouldSendEffort =
+    eff &&
+    provider.supportsReasoning !== false &&
+    !(thinking && thinking.type === "disabled") &&
+    (provider.supportsReasoning === true || Boolean(thinking));
+  if (shouldSendEffort) {
     body.reasoning_effort = eff;
   }
   if (tools && tools.length) {

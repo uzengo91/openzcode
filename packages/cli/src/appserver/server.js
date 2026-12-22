@@ -153,19 +153,21 @@ function runAppServer() {
     },
     resolveSession: (sessionId) => (inbox ? inbox.hydrateSession(sessionId) : null),
     getSessionsForWorkspace: (wsKey) => {
-      const target = resolveWorkspace(wsKey || defaultWorkspace);
-      return storage.listSessions({ workspace: target }).map((s) => {
-        const snap = projectionStore.hasSession(s.id) ? projectionStore.getSessionSnapshot(s.id) : null;
-        return {
-          ...publicSession(s),
-          phase: snap ? snap.phase : "idle",
-          mode: snap ? snap.mode : undefined,
-          effort: snap ? snap.effort : undefined,
-          goal: snap ? snap.goal : null,
-          revision: snap ? snap.revision : 0,
-          logEpoch: snap ? snap.logEpoch : persistedMeta.logEpoch,
-        };
-      });
+      const targetKey = workspaceKey(wsKey || defaultWorkspace);
+      return storage.listSessions({})
+        .filter((s) => workspaceKey(s.workspace) === targetKey)
+        .map((s) => {
+          const snap = projectionStore.hasSession(s.id) ? projectionStore.getSessionSnapshot(s.id) : null;
+          return {
+            ...publicSession(s),
+            phase: snap ? snap.phase : "idle",
+            mode: snap ? snap.mode : undefined,
+            effort: snap ? snap.effort : undefined,
+            goal: snap ? snap.goal : null,
+            revision: snap ? snap.revision : 0,
+            logEpoch: snap ? snap.logEpoch : persistedMeta.logEpoch,
+          };
+        });
     },
     getWorkspaceConfig: (wsKey) => {
       const ctx = getWorkspaceContext(wsKey || defaultWorkspace);

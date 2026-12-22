@@ -496,7 +496,7 @@ class CommandInbox {
 
     const effectiveMode = normalizeMode(item.mode || st.mode) || st.mode;
     const effectiveEffort = normalizeEffort(item.effort || st.effort) || st.effort;
-    const providerId = item.providerId || st.providerId || null;
+    const explicitProviderId = item.providerId || null;
     const model = item.model || null;
 
     this.projectionStore.commitDelta(st.sessionId, [
@@ -512,7 +512,11 @@ class CommandInbox {
       effort: effectiveEffort,
     };
 
-    const baseProvider = this.getProvider ? this.getProvider(providerId) : null;
+    const baseProvider = this.getProvider
+      ? (explicitProviderId
+          ? this.getProvider(explicitProviderId)
+          : ((st.providerId ? this.getProvider(st.providerId) : null) || this.getProvider(null)))
+      : null;
     const provider = baseProvider && model ? { ...baseProvider, model } : baseProvider;
 
     const turnPromise = Promise.resolve()
@@ -596,7 +600,18 @@ class CommandInbox {
 
     if (cmd.type === COMMAND_TYPES.CREATE_SESSION) {
       const cfg = this.getConfig ? this.getConfig() : {};
-      const ws = this.resolveWorkspace(p.workspace);
+      let rawWorkspace = p.workspace;
+      if (typeof p.workspaceScope === "string" && p.workspaceScope.trim()) {
+        rawWorkspace = p.workspaceScope.trim();
+      } else if (
+        p.workspaceScope &&
+        typeof p.workspaceScope === "object" &&
+        typeof p.workspaceScope.workspacePath === "string" &&
+        p.workspaceScope.workspacePath.trim()
+      ) {
+        rawWorkspace = p.workspaceScope.workspacePath.trim();
+      }
+      const ws = this.resolveWorkspace(rawWorkspace);
       const mode = normalizeMode(p.mode || cfg.permissionMode) || "ask";
       const effort = normalizeEffort(p.effort || cfg.effort) || "high";
       const defaultProv = this.getProvider ? this.getProvider(p.providerId || null) : null;

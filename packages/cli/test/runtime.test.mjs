@@ -620,7 +620,7 @@ test("agent/loop: 4-tier permission modes (plan/ask/auto/full) and planMode abor
 
 /* ---------------- 6. OpenAI & Anthropic clients (mock fetch) ---------------- */
 
-test("llm/openai: reasoning_effort, reasoning_content/reasoning deltas, usage details, and tail buffer flush", async () => {
+test("llm/openai: reasoning_effort gating, reasoning_content/reasoning deltas, usage details, and tail buffer flush", async () => {
   const origFetch = globalThis.fetch;
   let capturedBody = null;
   globalThis.fetch = async (url, init) => {
@@ -636,9 +636,31 @@ test("llm/openai: reasoning_effort, reasoning_content/reasoning deltas, usage de
   };
 
   try {
+    // 1. Default provider (no supportsReasoning, no thinking): MUST NOT send reasoning_effort
+    await streamOpenAI({
+      provider: { baseUrl: "http://mock/v1", apiKey: "k", model: "gpt-4o" },
+      system: "sys",
+      messages: [{ role: "user", parts: [{ type: "text", text: "hi" }] }],
+      tools: [],
+      effort: "high",
+    });
+    assert.equal("reasoning_effort" in capturedBody, false, "must omit reasoning_effort by default");
+
+    // 2. Explicit supportsReasoning:false overrides thinking
+    await streamOpenAI({
+      provider: { baseUrl: "http://mock/v1", apiKey: "k", model: "gpt-4o", supportsReasoning: false },
+      system: "sys",
+      messages: [{ role: "user", parts: [{ type: "text", text: "hi" }] }],
+      tools: [],
+      effort: "low",
+      thinking: { type: "enabled" },
+    });
+    assert.equal("reasoning_effort" in capturedBody, false, "must omit reasoning_effort when supportsReasoning is false");
+
+    // 3. supportsReasoning:true sends reasoning_effort and parses reasoning deltas/usage/tail flush
     const deltas = [];
     const res = await streamOpenAI({
-      provider: { baseUrl: "http://mock/v1", apiKey: "k", model: "o3-mini" },
+      provider: { baseUrl: "http://mock/v1", apiKey: "k", model: "o3-mini", supportsReasoning: true },
       system: "sys",
       messages: [{ role: "user", parts: [{ type: "text", text: "hi" }] }],
       tools: [],
@@ -759,10 +781,88 @@ test("config.js: supports plan/ask/auto/full (yolo->full) and effort (default hi
 
     assert.throws(() => configStore.setOptions({ permissionMode: "bogus" }));
     assert.throws(() => configStore.setOptions({ effort: "extreme" }));
+
+    const withReasoning = configStore.normalizeProvider({
+      name: "r1",
+      protocol: "openai",
+      baseUrl: "https://example.com/v1",
+      apiKey: "sk-x",
+      model: "deepseek-reasoner",
+      supportsReasoning: true,
+    });
+    assert.equal(withReasoning.supportsReasoning, true);
+    const withoutReasoning = configStore.normalizeProvider({
+      name: "std",
+      protocol: "openai",
+      baseUrl: "https://example.com/v1",
+      apiKey: "sk-x",
+      model: "gpt-4o",
+      supportsReasoning: false,
+    });
+    assert.equal(withoutReasoning.supportsReasoning, false);
+    const omittedReasoning = configStore.normalizeProvider({
+      name: "plain",
+      protocol: "openai",
+      baseUrl: "https://example.com/v1",
+      apiKey: "sk-x",
+      model: "gpt-4o-mini",
+    });
+    assert.equal("supportsReasoning" in omittedReasoning, false);
   } finally {
     if (prevDir === undefined) delete process.env.OPENZCODE_CONFIG_DIR;
     else process.env.OPENZCODE_CONFIG_DIR = prevDir;
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("CommandInbox: createSession honors workspaceScope (string/object) and falls back if saved provider removed", async () => {
+  const customWs1 = makeTempDir("openzcode-ws-str-");
+  const customWs2 = makeTempDir("openzcode-ws-obj-");
+  const usedProviders = [];
+  const h = createHarness({
+    runTurnImpl: async ({ provider }) => {
+      usedProviders.push(provider?.id || null);
+      return { ok: true };
+    },
+  });
+  try {
+    const strAck = await h.inbox.dispatch(shared.createCommandEnvelope({
+      commandId: "ws_str_1",
+      clientId: "ui",
+      type: shared.COMMAND_TYPES.CREATE_SESSION,
+      payload: { title: "WS Str", workspaceScope: customWs1 },
+    }));
+    assert.equal(strAck.status, "accepted");
+    assert.equal(h.storage.getSession(strAck.sessionId).workspace, customWs1);
+
+    const objAck = await h.inbox.dispatch(shared.createCommandEnvelope({
+      commandId: "ws_obj_1",
+      clientId: "ui",
+      type: shared.COMMAND_TYPES.CREATE_SESSION,
+      payload: {
+        title: "WS Obj",
+        workspaceScope: shared.createLocalScope(customWs2),
+        providerId: "prov_removed",
+      },
+    }));
+    assert.equal(objAck.status, "accepted");
+    assert.equal(h.storage.getSession(objAck.sessionId).workspace, customWs2);
+
+    // Sending without explicit providerId falls back to default provider when st.providerId no longer exists
+    const sendAck = await h.inbox.dispatch(shared.createCommandEnvelope({
+      commandId: "ws_obj_send",
+      clientId: "ui",
+      sessionId: objAck.sessionId,
+      type: shared.COMMAND_TYPES.SEND_TEXT,
+      payload: { text: "fallback test" },
+    }));
+    assert.equal(sendAck.status, "accepted");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(usedProviders, ["prov_test"]);
+  } finally {
+    h.cleanup();
+    fs.rmSync(customWs1, { recursive: true, force: true });
+    fs.rmSync(customWs2, { recursive: true, force: true });
   }
 });
 
