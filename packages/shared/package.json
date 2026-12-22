@@ -1,0 +1,12 @@
+{
+  "name": "@openzcode/shared",
+  "version": "0.6.0",
+  "private": true,
+  "description": "OpenZCode unified protocol v2.0, NDJSON framing, workspace scope helpers, pure projection reducer, and platform service contracts",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "node --test test/shared.test.mjs"
+  }
+}
