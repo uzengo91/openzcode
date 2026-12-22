@@ -592,6 +592,17 @@ test("projection: applyProjectionFrame enforces logEpoch and seq strictly", () =
     applyProjectionFrame(r2.snapshot, { type: "delta", logEpoch: 2, fromSeq: 6, toSeq: 5, revision: 7, ops: [] }).status,
     "need_resync"
   );
+  const badOpsRes = applyProjectionFrame(r2.snapshot, {
+    type: "delta",
+    logEpoch: 2,
+    fromSeq: 6,
+    toSeq: 7,
+    revision: 7,
+    ops: "not-an-array",
+  });
+  assert.equal(badOpsRes.status, "need_resync");
+  assert.equal(badOpsRes.snapshot, r2.snapshot);
+  assert.equal(badOpsRes.snapshot.seq, 6);
 });
 
 /* ---------------- platform ---------------- */

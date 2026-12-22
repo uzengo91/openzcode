@@ -379,7 +379,8 @@ function applyProjectionFrame(currentSnapshot, frame) {
       !isNonNegativeInt(frame.fromSeq) ||
       !isNonNegativeInt(frame.toSeq) ||
       !isNonNegativeInt(frame.revision) ||
-      frame.toSeq < frame.fromSeq
+      frame.toSeq < frame.fromSeq ||
+      !Array.isArray(frame.ops)
     ) {
       return { status: "need_resync", snapshot: currentSnapshot };
     }
