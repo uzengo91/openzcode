@@ -665,6 +665,9 @@ function syncToolbar() {
     chip.textContent = effectiveMode;
     chip.className = "chip " + effectiveMode;
   }
+  document.querySelectorAll('input[name="perm"]').forEach((r) => {
+    r.checked = r.value === effectiveMode;
+  });
 
   if (modelSelect) {
     modelSelect.textContent = "";
@@ -1098,8 +1101,10 @@ function renderSettings() {
     list.appendChild(el);
   }
 
-  const normalizedMode = normalizeClientMode(cfg.permissionMode);
-  document.querySelectorAll('input[name="perm"]').forEach((r) => { r.checked = r.value === normalizedMode; });
+  const effectiveMode = normalizeClientMode(
+    (state.currentSession && state.sessionMode) || cfg.permissionMode || "ask"
+  );
+  document.querySelectorAll('input[name="perm"]').forEach((r) => { r.checked = r.value === effectiveMode; });
 
   const about = $("#about-line");
   if (about) about.textContent = `OpenZCode MVP — CLI + Electron App · app-server over stdio JSON-RPC · workspace: ${state.workspace}`;
@@ -1355,8 +1360,26 @@ function bindEvents() {
 
   document.querySelectorAll('input[name="perm"]').forEach((r) =>
     r.addEventListener("change", async () => {
-      state.config = await rpc("config/setOptions", { permissionMode: r.value });
-      await loadConfig();
+      const mode = normalizeClientMode(r.value);
+      try {
+        if (state.currentSession?.id) {
+          const ack = await rpc("v2/command", {
+            type: "switchMode",
+            sessionId: state.currentSession.id,
+            payload: { mode },
+          });
+          if (ack && (ack.status === "rejected" || ack.status === "failed")) {
+            throw new Error(ack.reason || `切换模式失败 (${ack.status})`);
+          }
+          state.sessionMode = mode;
+          state.currentSession.mode = mode;
+        }
+        state.config = await rpc("config/setOptions", { permissionMode: mode });
+        await loadConfig();
+      } catch (e) {
+        toast(`切换模式失败: ${e.message}`);
+        syncToolbar();
+      }
     })
   );
 
