@@ -80,30 +80,49 @@ async function parseError(res) {
   return `HTTP ${res.status} ${res.statusText}: ${snippet}`;
 }
 
+const { normalizeEffort } = require("../shared-ref");
+
 function makeSseParser(onEvent) {
   let buf = "";
-  return (chunk) => {
+  function processLine(rawLine) {
+    const line = rawLine.replace(/\r$/, "");
+    if (!line || line.startsWith(":")) return;
+    if (!line.startsWith("data:")) return;
+    const data = line.slice(5).trim();
+    if (data === "[DONE]") { onEvent(null, true); return; }
+    try { onEvent(JSON.parse(data), false); } catch {}
+  }
+  const push = (chunk) => {
     buf += chunk;
     let idx;
     while ((idx = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, idx).replace(/\r$/, "");
+      const line = buf.slice(0, idx);
       buf = buf.slice(idx + 1);
-      if (!line || line.startsWith(":")) continue;
-      if (!line.startsWith("data:")) continue;
-      const data = line.slice(5).trim();
-      if (data === "[DONE]") { onEvent(null, true); return; }
-      try { onEvent(JSON.parse(data), false); } catch {}
+      processLine(line);
     }
   };
+  push.flush = () => {
+    if (buf.length > 0) {
+      const tail = buf;
+      buf = "";
+      processLine(tail);
+    }
+  };
+  return push;
 }
 
-async function streamOpenAI({ provider, system, messages, tools, signal, onDelta, openConnection }) {
+async function streamOpenAI({ provider, system, messages, tools, signal, onDelta, openConnection, effort, thinking, cacheControl }) {
+  void cacheControl;
   const body = {
     model: provider.model,
     messages: toOpenAIMessages(system, messages),
     stream: true,
     stream_options: { include_usage: true },
   };
+  const eff = effort !== undefined && effort !== null ? normalizeEffort(effort) : null;
+  if (eff && provider.supportsReasoning !== false && !(thinking && thinking.type === "disabled")) {
+    body.reasoning_effort = eff;
+  }
   if (tools && tools.length) {
     body.tools = tools.map((t) => ({
       type: "function",
@@ -122,17 +141,26 @@ async function streamOpenAI({ provider, system, messages, tools, signal, onDelta
   if (!res.ok) throw new Error(await parseError(res));
 
   const textChunks = [];
+  const reasoningChunks = [];
   const toolAcc = new Map(); // index -> {id, name, arguments}
   let usage = null;
   let finishReason = null;
 
   const handleData = (data, done) => {
-    if (done) return;
+    if (done || !data) return;
     if (data.usage) usage = data.usage;
     const choice = data.choices && data.choices[0];
     if (!choice) return;
     if (choice.finish_reason) finishReason = choice.finish_reason;
     const delta = choice.delta || {};
+    const reasoningChunk =
+      typeof delta.reasoning_content === "string" && delta.reasoning_content
+        ? delta.reasoning_content
+        : (typeof delta.reasoning === "string" && delta.reasoning ? delta.reasoning : "");
+    if (reasoningChunk) {
+      reasoningChunks.push(reasoningChunk);
+      onDelta && onDelta({ type: "reasoning", text: reasoningChunk });
+    }
     if (typeof delta.content === "string" && delta.content) {
       textChunks.push(delta.content);
       onDelta && onDelta({ type: "text", text: delta.content });
@@ -166,7 +194,7 @@ async function streamOpenAI({ provider, system, messages, tools, signal, onDelta
         ({ done, value: chunk } = await reader.read());
       } catch (e) {
         clearTimeout(idle);
-        if (textChunks.length || toolAcc.size) break; // got partial data, treat as end
+        if (textChunks.length || reasoningChunks.length || toolAcc.size) break; // got partial data, treat as end
         throw new Error(`模型流中断: ${e.message || e}`);
       }
       clearTimeout(idle);
@@ -174,6 +202,7 @@ async function streamOpenAI({ provider, system, messages, tools, signal, onDelta
       push(decoder.decode(chunk, { stream: true }));
     }
     push(decoder.decode());
+    push.flush();
   } else {
     // Gateway ignored stream:true — fall back to a single JSON payload.
     const data = await res.json();
@@ -192,13 +221,34 @@ async function streamOpenAI({ provider, system, messages, tools, signal, onDelta
     return { id: acc.id || `call_${i}`, name: acc.name, input };
   });
 
+  const promptTokens = usage ? (usage.prompt_tokens ?? 0) : 0;
+  const completionTokens = usage ? (usage.completion_tokens ?? 0) : 0;
+  const cacheReadTokens = usage
+    ? (usage.prompt_tokens_details?.cached_tokens ?? usage.cache_read_input_tokens ?? 0)
+    : 0;
+  const cacheWriteTokens = usage
+    ? (usage.prompt_tokens_details?.cache_creation_tokens ?? usage.cache_creation_input_tokens ?? 0)
+    : 0;
+  const reasoningTokens = usage
+    ? (usage.completion_tokens_details?.reasoning_tokens ?? 0)
+    : 0;
+  const totalTokens = usage
+    ? (usage.total_tokens ?? (promptTokens + completionTokens))
+    : 0;
+
   return {
     text: textChunks.join(""),
+    reasoning: reasoningChunks.join(""),
     toolCalls,
     finishReason,
-    usage: usage
-      ? { promptTokens: usage.prompt_tokens ?? 0, completionTokens: usage.completion_tokens ?? 0 }
-      : { promptTokens: 0, completionTokens: 0 },
+    usage: {
+      promptTokens,
+      completionTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      reasoningTokens,
+      totalTokens,
+    },
   };
 }
 

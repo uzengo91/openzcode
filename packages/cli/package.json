@@ -7,7 +7,8 @@
     "openzcode": "./dist/openzcode.cjs"
   },
   "scripts": {
-    "build": "node ../../scripts/build-cli.mjs"
+    "build": "node ../../scripts/build-cli.mjs",
+    "test": "node --test test/runtime.test.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.24.0"
