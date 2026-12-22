@@ -5,7 +5,8 @@
   "description": "OpenZCode desktop App — Electron GUI frontend driving the CLI engine over stdio JSON-RPC",
   "main": "main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "test": "node --test test/app-host-wiring.test.mjs"
   },
   "devDependencies": {
     "electron": "^41.0.3"

@@ -1,6 +1,7 @@
-// OpenZCode desktop App — Electron main process.
-// The GUI is a frontend: every domain call is proxied over stdio JSON-RPC to
-// the CLI engine running in app-server mode (one process per workspace).
+// OpenZCode desktop App — thin Electron main process.
+// Owns only window lifecycle, native directory picker dialog, IPC forwarding,
+// and graceful host shutdown; all session/workspace engine logic lives in
+// @openzcode/host and the CLI app-server.
 "use strict";
 
 process.title = "openzcode-app";
@@ -10,11 +11,25 @@ const path = require("node:path");
 const os = require("node:os");
 const { AgentProcessManager } = require("./host/agent-process-manager");
 
+function loadShared() {
+  try {
+    return require("@openzcode/shared");
+  } catch (err) {
+    if (err && err.code === "MODULE_NOT_FOUND") {
+      return require("../shared");
+    }
+    throw err;
+  }
+}
+
+const { UNIFIED_PROTOCOL_VERSION, workspaceKey: computeWorkspaceKey } = loadShared();
+
 const DEFAULT_WORKSPACE = process.env.OPENZCODE_WORKSPACE || path.join(os.homedir(), ".openzcode", "workspace", "default");
 
 let win = null;
 let manager = null;
 let currentWorkspace = DEFAULT_WORKSPACE;
+let quitting = false;
 
 function createWindow() {
   win = new BrowserWindow({
@@ -45,6 +60,7 @@ app.whenReady().then(async () => {
   app.setAccessibilitySupportEnabled(true); // expose AX tree for automation/testing
 
   manager = new AgentProcessManager({
+    // Forwards v2/projection, session/event, mcp/status, automation/status, engine/log.
     onEvent: (method, params) => broadcast(method, params),
     onStatus: (status) => broadcast("engine/status", status),
   });
@@ -53,24 +69,41 @@ app.whenReady().then(async () => {
 
   ipcMain.handle("rpc", async (_ev, { method, params }) => {
     if (method === "app/state") {
+      const activeWorkspace = (manager && manager.workspace) || currentWorkspace;
       return {
-        workspace: currentWorkspace,
+        workspace: activeWorkspace,
+        workspaceKey: (manager && manager.workspaceKey) || computeWorkspaceKey(activeWorkspace),
         version: app.getVersion(),
         platform: process.platform,
         engineReady: !!(manager && manager.ready),
+        protocolVersion: (manager && manager.protocolVersion) || UNIFIED_PROTOCOL_VERSION,
       };
     }
     if (method === "workspace/pick") {
       const r = await dialog.showOpenDialog(win, { properties: ["openDirectory", "createDirectory"] });
-      if (r.canceled || !r.filePaths[0]) return { picked: currentWorkspace };
-      const picked = r.filePaths[0];
-      if (picked !== currentWorkspace) {
-        currentWorkspace = picked;
-        await manager.setWorkspace(picked);
+      if (r.canceled || !r.filePaths[0]) {
+        return {
+          picked: currentWorkspace,
+          workspaceKey: computeWorkspaceKey(currentWorkspace),
+        };
       }
-      return { picked };
+      const picked = r.filePaths[0];
+      if (computeWorkspaceKey(picked) !== computeWorkspaceKey(currentWorkspace)) {
+        const prevWorkspace = currentWorkspace;
+        currentWorkspace = picked;
+        try {
+          await manager.setWorkspace(picked);
+          currentWorkspace = manager.workspace || picked;
+        } catch (err) {
+          currentWorkspace = manager.workspace || prevWorkspace;
+          throw err;
+        }
+      }
+      return {
+        picked: currentWorkspace,
+        workspaceKey: computeWorkspaceKey(currentWorkspace),
+      };
     }
-    // everything else goes to the CLI engine
     return manager.rpcCall(method, params);
   });
 
@@ -89,6 +122,13 @@ app.on("window-all-closed", () => {
   app.quit();
 });
 
-app.on("before-quit", () => {
-  if (manager) manager.shutdown();
+app.on("before-quit", (ev) => {
+  if (quitting || !manager) return;
+  quitting = true;
+  ev.preventDefault();
+  Promise.resolve(manager.shutdown())
+    .catch((e) => console.error("engine shutdown failed:", e?.message || e))
+    .finally(() => {
+      app.quit();
+    });
 });

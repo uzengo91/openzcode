@@ -117,7 +117,9 @@ body {
   font-size: 11px; padding: 2px 8px; border-radius: 20px; background: var(--bg-active);
   border: 1px solid var(--border); color: var(--text-dim);
 }
-.chip.yolo { color: var(--yellow); border-color: #57430f; }
+.chip.yolo, .chip.full { color: var(--yellow); border-color: #57430f; }
+.chip.plan { color: #7fb1ff; border-color: #2c4a77; }
+.chip.auto { color: var(--green); border-color: #1f5c47; }
 .chip.ask { color: var(--text-dim); }
 .header-right { display: flex; gap: 8px; align-items: center; }
 
@@ -189,6 +191,24 @@ body {
 /* composer */
 #composer-wrap { flex: none; padding: 10px 24px 14px; background: var(--bg); border-top: 1px solid var(--border); }
 #toast-zone { max-width: 860px; margin: 0 auto 8px; }
+.queue-bar {
+  max-width: 860px; margin: 0 auto 8px;
+  border: 1px solid #2c4a77; background: #10203a; border-radius: 9px;
+  padding: 6px 10px; display: flex; flex-direction: column; gap: 4px;
+  font-size: 12px; color: var(--text);
+}
+.queue-bar-head {
+  font-size: 11px; color: #7fb1ff; font-weight: 600;
+  display: flex; align-items: center; justify-content: space-between;
+}
+.queue-item {
+  display: flex; align-items: center; gap: 8px;
+  padding: 2px 6px; border-radius: 6px; background: rgba(13, 17, 23, 0.55);
+}
+.queue-item .q-text {
+  flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-dim); font-size: 12px;
+}
 .toast {
   background: #3b1519; border: 1px solid #7f1d1d; color: #fecaca;
   border-radius: 8px; padding: 8px 12px; font-size: 12.5px; margin-bottom: 6px;
