@@ -1,53 +1,197 @@
 // The agent loop: user text → LLM (stream) → tool calls → tool results → repeat.
 // Every model request/response is double-written: structured storage + rollout jsonl.
+// All mutable session state (plan mode, alwaysAllowed, pendingInteractions) is
+// injected per session via runtimeState — no module-level singletons.
 "use strict";
 
-const configStore = require("../config");
 const { chatStream } = require("../llm/client");
 const { buildSystemPrompt } = require("./system");
-const { toolDefinitions, getTool } = require("./tools");
+const { toolDefinitions, getTool, resolveInWorkspace } = require("./tools");
 const { appendRollout } = require("../rollout");
-const { VERSION } = require("../version");
+const { normalizeMode, normalizeEffort } = require("../shared-ref");
 
 function truncateForEvent(text, n = 4000) {
   if (typeof text !== "string") text = String(text ?? "");
   return text.length > n ? text.slice(0, n) + `…[截断,共${text.length}字符]` : text;
 }
 
-const WRITE_CLASS_TOOLS = new Set(["bash", "write_file", "edit_file", "todo_write", "computer_click", "computer_type", "computer_key", "computer_scroll", "browser_click", "browser_type", "browser_evaluate", "Agent", "CronCreate", "CronUpdate", "CronDelete"]);
-// per-session plan-mode state persisted across turns (session id → {active, text})
-const sessionPlanState = new Map();
+const WRITE_CLASS_TOOLS = new Set([
+  "bash",
+  "write_file",
+  "edit_file",
+  "todo_write",
+  "computer_click",
+  "computer_type",
+  "computer_key",
+  "computer_scroll",
+  "computer_click_ref",
+  "computer_set_value",
+  "browser_click",
+  "browser_type",
+  "browser_evaluate",
+  "Agent",
+  "CronCreate",
+  "CronUpdate",
+  "CronDelete",
+]);
 
-/** plan-mode controls passed to tools via extensions */
-function createPlanMode(storage) {
+const WORKSPACE_AUTO_ALLOW_FILE_TOOLS = new Set(["write_file", "edit_file"]);
+
+function createRuntimeState({ mode = "ask", alwaysAllowed } = {}) {
+  const normalized = normalizeMode(mode) || "ask";
   return {
-    forSession(sessionId) {
-      if (!sessionPlanState.has(sessionId)) sessionPlanState.set(sessionId, { active: false, text: "" });
-      const st = sessionPlanState.get(sessionId);
+    plan: { active: normalized === "plan", text: "", pendingApproval: null },
+    alwaysAllowed: alwaysAllowed instanceof Set ? alwaysAllowed : new Set(),
+    pendingInteractions: new Map(),
+  };
+}
+
+/**
+ * Determine whether a tool invocation requires interactive user approval under
+ * the 4-tier execution mode:
+ *   - plan: write-class tools are denied outright before approval check
+ *   - ask:  all danger tools require approval (unless alwaysAllowed)
+ *   - auto: file writes strictly inside workspace (and todo_write) auto-allow;
+ *           bash, out-of-workspace writes, and other danger tools require approval
+ *   - full: allow all (legacy "yolo" normalizes to "full")
+ */
+function needsApproval(tool, input, mode, workspace, alwaysAllowed) {
+  const normalized = normalizeMode(mode) || "ask";
+  if (normalized === "full") return false;
+  if (!tool || !tool.danger) return false;
+  if (alwaysAllowed && alwaysAllowed.has(tool.name)) return false;
+
+  if (normalized === "auto") {
+    if (tool.name === "todo_write") return false;
+    if (WORKSPACE_AUTO_ALLOW_FILE_TOOLS.has(tool.name)) {
+      const targetPath = input && typeof input.path === "string" ? input.path.trim() : "";
+      if (targetPath && workspace) {
+        return !resolveInWorkspace(workspace, targetPath).inside;
+      }
+      return true;
+    }
+    return true;
+  }
+
+  return true;
+}
+
+/**
+ * Per-session plan-mode controller backed by injected runtimeState (no globals).
+ * Accepts either a runtimeState object, a `(sessionId) => runtimeState` getter,
+ * or nothing (in which case a local per-instance Map is used — never module-global).
+ */
+function createPlanMode(runtimeStateOrGetter) {
+  const localStates = new Map();
+
+  function getState(sessionId) {
+    if (typeof runtimeStateOrGetter === "function") {
+      return runtimeStateOrGetter(sessionId);
+    }
+    if (runtimeStateOrGetter && typeof runtimeStateOrGetter === "object" && runtimeStateOrGetter.plan) {
+      return runtimeStateOrGetter;
+    }
+    if (!localStates.has(sessionId)) {
+      localStates.set(sessionId, createRuntimeState());
+    }
+    return localStates.get(sessionId);
+  }
+
+  return {
+    forSession(sessionId, { signal: defaultSignal, registerInteraction, emit: defaultEmit } = {}) {
+      const rt = getState(sessionId);
+      const st = rt.plan || (rt.plan = { active: false, text: "", pendingApproval: null });
+
       return {
-        isActive: () => st.active,
+        isActive: () => !!st.active,
         async enter() {
           st.active = true;
           st.text = "";
-          return { ok: true, output: "已进入计划模式(plan): 只能读取/搜索/产出计划, 写类工具被拒绝。调研充分后用 ExitPlanMode 提交计划。" };
+          return {
+            ok: true,
+            output: "已进入计划模式(plan): 只能读取/搜索/产出计划, 写类工具被拒绝。调研充分后用 ExitPlanMode 提交计划。",
+          };
         },
-        async exit(planText) {
+        async exit(planText, { signal: callSignal } = {}) {
+          const signal = callSignal || defaultSignal;
           st.text = planText;
-          // approval via permission channel: approve(id) resolves {allow}
+          if (signal?.aborted) {
+            return { ok: false, output: "已停止，取消计划审批。" };
+          }
+          const emitFn = defaultEmit || st.emit;
+          if (!emitFn && !registerInteraction) {
+            return { ok: false, output: "当前环境不支持计划审批(非交互模式), 请直接执行或切换权限模式。" };
+          }
+
+          const id = "plan_" + Math.random().toString(36).slice(2, 10);
+
+          if (typeof registerInteraction === "function") {
+            return new Promise((resolve) => {
+              const entry = registerInteraction(sessionId, {
+                id,
+                kind: "plan",
+                payload: { plan: planText },
+                signal,
+                onResolve: (resolution) => {
+                  const cancelled = !!resolution?.cancelled;
+                  const allow = !cancelled && !!resolution?.allow;
+                  if (!cancelled) st.active = !allow;
+                  if (emitFn) emitFn({ type: "plan_resolved", id, allow, cancelled });
+                  resolve({
+                    ok: !cancelled,
+                    output: cancelled
+                      ? "用户取消了计划审批, 仍处于计划模式。"
+                      : allow
+                        ? "用户已批准计划。已退出计划模式, 现在开始按计划执行。"
+                        : "用户拒绝了该计划。仍处于计划模式, 请根据反馈调整计划后重新 ExitPlanMode。",
+                  });
+                },
+                onTimeout: () => {
+                  resolve({ ok: false, output: "计划审批超时未响应, 仍处于计划模式。" });
+                },
+                onAbort: () => {
+                  resolve({ ok: false, output: "已停止，取消计划审批。" });
+                },
+              });
+              if (entry && emitFn) {
+                emitFn({ type: "plan_request", id, plan: planText });
+              }
+            });
+          }
+
+          // Fallback path for standalone callers without CommandInbox registerInteraction.
           return new Promise((resolve) => {
-            const id = "plan_" + Math.random().toString(36).slice(2, 10);
-            st.pendingApproval = { id, planText, resolve };
-            // emit is bound later via st.emit (set by the server adapter)
-            if (st.emit) st.emit({ type: "plan_request", id, plan: planText });
-            else resolve({ ok: false, output: "当前环境不支持计划审批(非交互模式), 请直接执行或切换权限模式。" });
-            setTimeout(() => {
-              if (st.pendingApproval) { st.pendingApproval = null; resolve({ ok: false, output: "计划审批超时未响应, 仍处于计划模式。" }); }
+            let settled = false;
+            let timer = null;
+            const onAbort = () => {
+              if (settled) return;
+              settled = true;
+              if (timer) clearTimeout(timer);
+              if (st.pendingApproval?.id === id) st.pendingApproval = null;
+              resolve({ ok: false, output: "已停止，取消计划审批。" });
+            };
+            const finish = (res) => {
+              if (settled) return;
+              settled = true;
+              if (timer) clearTimeout(timer);
+              if (signal) signal.removeEventListener("abort", onAbort);
+              if (st.pendingApproval?.id === id) st.pendingApproval = null;
+              resolve(res);
+            };
+            st.pendingApproval = { id, planText, resolve: finish };
+            if (signal) signal.addEventListener("abort", onAbort, { once: true });
+            timer = setTimeout(() => {
+              if (st.pendingApproval?.id === id) {
+                finish({ ok: false, output: "计划审批超时未响应, 仍处于计划模式。" });
+              }
             }, 600000);
+            if (timer && typeof timer.unref === "function") timer.unref();
+            emitFn({ type: "plan_request", id, plan: planText });
           });
         },
         approve(id, allow) {
           const p = st.pendingApproval;
-          if (!p || p.id !== id) return false;
+          if (!p || p.id !== id || typeof p.resolve !== "function") return false;
           st.pendingApproval = null;
           st.active = !allow;
           p.resolve({
@@ -68,24 +212,47 @@ async function runAgentTurn({
   session,
   userText,
   provider,
-  config,
+  config = {},
   storage,
-  emit,
+  emit = () => {},
   permissionHandler,
   signal,
-  extensions = {}, // { mcpManager, skills, memory, hooks, planMode, askUser, subagents, automations }
+  runtimeState,
+  extensions = {}, // { mcpManager, skills, memory, hooks, planMode, askUser, subagents, onHistoryRewrite }
 }) {
   const sessionId = session.id;
   const workspace = session.workspace;
   const maxIterations = config.maxIterations || 40;
+  const mode = normalizeMode(config.permissionMode) || "ask";
+  const effort = normalizeEffort(config.effort) || "high";
+
+  const rt = runtimeState || createRuntimeState({ mode });
+  const planBlock = rt.plan || (rt.plan = { active: mode === "plan", text: "", pendingApproval: null });
+  if (mode === "plan") planBlock.active = true;
+  const alwaysAllowed = rt.alwaysAllowed || (rt.alwaysAllowed = new Set());
 
   emit({ type: "turn_started" });
+
+  if (signal?.aborted) {
+    emit({ type: "turn_done", ok: false, aborted: true, error: "已停止" });
+    return { ok: false, aborted: true, error: "已停止" };
+  }
 
   // auto-compact when context is over budget (before building the request)
   try {
     const { maybeAutoCompact } = require("../compact");
-    await maybeAutoCompact({ storage, sessionId, provider, config, emit });
-  } catch {}
+    const compactRes = await maybeAutoCompact({ storage, sessionId, provider, config, emit });
+    if (compactRes && compactRes.compacted && typeof extensions.onHistoryRewrite === "function") {
+      extensions.onHistoryRewrite(compactRes);
+    }
+  } catch (err) {
+    emit({ type: "compact_error", error: err?.message || String(err) });
+  }
+
+  if (signal?.aborted) {
+    emit({ type: "turn_done", ok: false, aborted: true, error: "已停止" });
+    return { ok: false, aborted: true, error: "已停止" };
+  }
 
   // 1. persist user message + auto title
   const userMsg = storage.appendMessage(sessionId, "user", [{ type: "text", text: userText }]);
@@ -109,19 +276,22 @@ async function runAgentTurn({
   });
   const history = storage.getMessages(sessionId).map((m) => ({ role: m.role, parts: m.parts }));
 
-  const alwaysAllowed = new Set();
-  // plan-mode state persists across turns of the same session; fresh plan run
-  // (permissionMode==="plan" not used by app UI — mode via tools) seeds from config
-  if (!sessionPlanState.has(sessionId)) {
-    sessionPlanState.set(sessionId, { active: config.permissionMode === "plan", text: "" });
-  }
-  const planBlock = sessionPlanState.get(sessionId);
-  let totalUsage = { promptTokens: 0, completionTokens: 0 };
+  const totalUsage = {
+    promptTokens: 0,
+    completionTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
+    totalTokens: 0,
+  };
   let iterations = 0;
   const turnStartedAt = Date.now();
 
   try {
     for (let iter = 0; iter < maxIterations; iter++) {
+      if (signal?.aborted) {
+        throw Object.assign(new Error("已停止"), { name: "AbortError" });
+      }
       iterations = iter + 1;
       // 3. stream one model response
       const requestAt = Date.now();
@@ -129,6 +299,7 @@ async function runAgentTurn({
         type: "model_request",
         iteration: iter,
         model: provider?.model,
+        effort,
         provider: provider ? { baseUrl: provider.baseUrl, protocol: provider.protocol } : null,
         request: { system: system.slice(0, 500) + "…", messageCount: history.length, tools: tools.map((t) => t.name) },
       });
@@ -146,10 +317,15 @@ async function runAgentTurn({
               messages: history,
               tools,
               signal,
+              effort,
+              thinking: config.thinking,
+              cacheControl: config.cacheControl,
               onDelta: (d) => {
                 if (d.type === "text") {
                   partialText += d.text;
                   emit({ type: "text_delta", text: d.text });
+                } else if (d.type === "reasoning") {
+                  emit({ type: "reasoning_delta", text: d.text });
                 }
               },
             });
@@ -176,22 +352,58 @@ async function runAgentTurn({
       }
 
       const durationMs = Date.now() - requestAt;
-      totalUsage.promptTokens += response.usage.promptTokens;
-      totalUsage.completionTokens += response.usage.completionTokens;
+      const u = response.usage || {};
+      const promptTokens = u.promptTokens ?? 0;
+      const completionTokens = u.completionTokens ?? 0;
+      const cacheReadTokens = u.cacheReadTokens ?? 0;
+      const cacheWriteTokens = u.cacheWriteTokens ?? 0;
+      const reasoningTokens = u.reasoningTokens ?? 0;
+      const totalTokens = u.totalTokens ?? (promptTokens + completionTokens);
+
+      totalUsage.promptTokens += promptTokens;
+      totalUsage.completionTokens += completionTokens;
+      totalUsage.cacheReadTokens += cacheReadTokens;
+      totalUsage.cacheWriteTokens += cacheWriteTokens;
+      totalUsage.reasoningTokens += reasoningTokens;
+      totalUsage.totalTokens += totalTokens;
+
       storage.recordModelUsage({
-        sessionId, model: provider?.model,
-        promptTokens: response.usage.promptTokens,
-        completionTokens: response.usage.completionTokens,
+        sessionId,
+        model: provider?.model,
+        promptTokens,
+        completionTokens,
         durationMs,
       });
-      emit({ type: "usage", promptTokens: response.usage.promptTokens, completionTokens: response.usage.completionTokens, durationMs });
+      emit({
+        type: "usage",
+        promptTokens,
+        completionTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        reasoningTokens,
+        totalTokens,
+        durationMs,
+      });
       appendRollout(sessionId, {
-        type: "model_response", iteration: iter, durationMs,
-        response: { text: response.text, toolCalls: response.toolCalls, usage: response.usage, finishReason: response.finishReason },
+        type: "model_response",
+        iteration: iter,
+        durationMs,
+        response: {
+          text: response.text,
+          reasoning: response.reasoning || undefined,
+          toolCalls: response.toolCalls,
+          usage: response.usage,
+          finishReason: response.finishReason,
+        },
       });
 
-      // 4. persist assistant message (text + tool_use parts)
+      // 4. persist assistant message (signed thinking blocks + text + tool_use parts)
       const parts = [];
+      if (Array.isArray(response.thinkingBlocks)) {
+        for (const tb of response.thinkingBlocks) {
+          if (tb && typeof tb === "object") parts.push(tb);
+        }
+      }
       if (response.text) parts.push({ type: "text", text: response.text });
       for (const tc of response.toolCalls) parts.push({ type: "tool_use", id: tc.id, name: tc.name, input: tc.input });
       if (!parts.length) parts.push({ type: "text", text: "(空响应)" });
@@ -203,11 +415,15 @@ async function runAgentTurn({
       history.push({ role: "assistant", parts });
 
       // 5. execute tool calls sequentially
-      const mcpDefs = extensions.mcpManager ? await extensions.mcpManager.toolDefinitions() : [];
+      const loopMcpDefs = extensions.mcpManager ? await extensions.mcpManager.toolDefinitions() : [];
       for (const tc of response.toolCalls) {
+        if (signal?.aborted) {
+          throw Object.assign(new Error("已停止"), { name: "AbortError" });
+        }
+
         let tool = getTool(tc.name);
         if (!tool && tc.name.startsWith("mcp__")) {
-          const def = mcpDefs.find((d) => d.name === tc.name);
+          const def = loopMcpDefs.find((d) => d.name === tc.name);
           if (def && extensions.mcpManager) {
             tool = {
               name: tc.name,
@@ -220,8 +436,11 @@ async function runAgentTurn({
         let denied = false;
 
         /* ---- plan mode: deny write-class tools until plan approved ---- */
-        if (planBlock.active && WRITE_CLASS_TOOLS.has(tc.name)) {
-          result = { ok: false, output: "当前处于计划模式(plan): 只能读取和产出计划, 不能执行写操作。请用 ExitPlanMode 提交计划等待用户批准, 或提示用户切换权限模式。" };
+        if ((planBlock.active || mode === "plan") && WRITE_CLASS_TOOLS.has(tc.name)) {
+          result = {
+            ok: false,
+            output: "当前处于计划模式(plan): 只能读取和产出计划, 不能执行写操作。请用 ExitPlanMode 提交计划等待用户批准, 或提示用户切换权限模式。",
+          };
           denied = true;
         }
 
@@ -241,40 +460,48 @@ async function runAgentTurn({
         emit({ type: "tool_start", id: tc.id, name: tc.name, input: tc.input });
 
         if (denied) {
-          // denial from plan mode / hooks (set before tool lookup): still emit
-          // tool_end so the UI and tests observe what happened
           emit({
             type: "tool_end", id: tc.id, name: tc.name, ok: false, ms: 0,
             output: truncateForEvent(result.output, 2500),
           });
         } else if (!tool) {
           result = { ok: false, output: `未知工具: ${tc.name}` };
+          emit({
+            type: "tool_end", id: tc.id, name: tc.name, ok: false, ms: 0,
+            output: truncateForEvent(result.output, 2500),
+          });
         } else {
-          const wantsApproval = tool.danger && config.permissionMode === "ask" && !alwaysAllowed.has(tc.name);
+          const wantsApproval = needsApproval(tool, tc.input, mode, workspace, alwaysAllowed);
           if (wantsApproval && !permissionHandler) {
-            // non-interactive run (print mode) without yolo: deny dangerous ops
-            result = { ok: false, output: "非交互模式下拒绝执行危险操作 — 使用 --yolo 显式放行，或在交互界面中批准。" };
+            result = { ok: false, output: "非交互模式下拒绝执行危险操作 — 请切换为 full/yolo 模式，或在交互界面中批准。" };
             denied = true;
           } else if (wantsApproval) {
             const permId = "perm_" + Math.random().toString(36).slice(2, 10);
             emit({ type: "permission_request", id: permId, tool: tc.name, input: tc.input });
-            let decision = { allow: false, always: false };
+            let decision;
             try {
               decision = await permissionHandler({ id: permId, sessionId, tool: tc.name, input: tc.input, signal });
-            } catch {}
-            storage.recordPermission({ permId, sessionId, tool: tc.name, input: tc.input, allowed: decision.allow });
-            emit({ type: "permission_resolved", id: permId, allow: decision.allow });
-            if (decision.always) alwaysAllowed.add(tc.name);
-            if (!decision.allow) denied = true;
+            } catch (err) {
+              if (signal?.aborted || err?.name === "AbortError") {
+                throw Object.assign(new Error("已停止"), { name: "AbortError" });
+              }
+              decision = { allow: false, always: false };
+            }
+            if (signal?.aborted) {
+              throw Object.assign(new Error("已停止"), { name: "AbortError" });
+            }
+            const allow = !!decision?.allow;
+            const always = !!decision?.always;
+            storage.recordPermission({ permId, sessionId, tool: tc.name, input: tc.input, allowed: allow });
+            emit({ type: "permission_resolved", id: permId, allow, always });
+            if (always && allow) alwaysAllowed.add(tc.name);
+            if (!allow) denied = true;
           }
+
           if (denied && !result) {
             result = { ok: false, output: "用户拒绝了此操作。请调整方案或向用户解释后重试。" };
-          } else if (denied) {
-            // keep the more specific denial reason already set
           }
           if (denied) {
-            // all denial paths (plan mode / hook / permission / non-interactive)
-            // surface a tool_end so UI and tests can observe the denial
             emit({
               type: "tool_end", id: tc.id, name: tc.name, ok: false, ms: 0,
               output: truncateForEvent(result.output, 2500),
@@ -282,17 +509,28 @@ async function runAgentTurn({
           } else {
             const t0 = Date.now();
             try {
+              const pm = extensions.planMode
+                ? extensions.planMode.forSession(sessionId, { signal, emit })
+                : null;
               result = await tool.run(tc.input ?? {}, {
-                workspace, sessionId, storage, config, emit, signal,
+                workspace,
+                sessionId,
+                storage,
+                config: { ...config, permissionMode: mode, effort },
+                emit,
+                signal,
                 skills: extensions.skills,
                 automations: extensions.automations,
                 memory: extensions.memory,
                 hooks: extensions.hooks,
-                planMode: extensions.planMode ? extensions.planMode.forSession(sessionId) : null,
-                askUser: extensions.askUser ? (q) => extensions.askUser(sessionId, q) : null,
+                planMode: pm,
+                askUser: extensions.askUser ? (q) => extensions.askUser(sessionId, q, { signal }) : null,
                 subagents: extensions.subagents,
               });
             } catch (err) {
+              if (signal?.aborted || err?.name === "AbortError") {
+                throw Object.assign(new Error("已停止"), { name: "AbortError" });
+              }
               result = { ok: false, output: `工具执行异常: ${err.message}` };
             }
             const ms = Date.now() - t0;
@@ -316,14 +554,18 @@ async function runAgentTurn({
     }
 
     emit({ type: "turn_done", ok: true, iterations, usage: totalUsage, ms: Date.now() - turnStartedAt });
-    // clean up per-turn state that must not leak into finished sessions
-    if (sessionPlanState.get(sessionId) && !sessionPlanState.get(sessionId).active) sessionPlanState.delete(sessionId);
     return { ok: true, iterations, usage: totalUsage };
   } catch (err) {
     const aborted = err?.name === "AbortError" || signal?.aborted;
     emit({ type: "turn_done", ok: false, aborted, error: aborted ? "已停止" : (err.message || String(err)) });
-    return { ok: false, aborted, error: err.message || String(err) };
+    return { ok: false, aborted, error: aborted ? "已停止" : (err.message || String(err)) };
   }
 }
 
-module.exports = { runAgentTurn, createPlanMode, sessionPlanState, WRITE_CLASS_TOOLS };
+module.exports = {
+  runAgentTurn,
+  createPlanMode,
+  createRuntimeState,
+  needsApproval,
+  WRITE_CLASS_TOOLS,
+};

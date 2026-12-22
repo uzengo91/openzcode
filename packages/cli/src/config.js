@@ -7,8 +7,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { ensureDirs } = require("./paths");
+const { normalizeMode, normalizeEffort, MODES, EFFORTS } = require("./shared-ref");
 
-const DEFAULT_PERMISSION_MODE = "ask"; // "ask" | "yolo"
+const DEFAULT_PERMISSION_MODE = "ask"; // "plan" | "ask" | "auto" | "full" (legacy "yolo" -> "full")
+const DEFAULT_EFFORT = "high";         // "low" | "medium" | "high"
 const MAX_ITERATIONS = 40;
 
 function configPath() {
@@ -29,11 +31,13 @@ function load() {
       providers: [],
       defaultProviderId: null,
       permissionMode: DEFAULT_PERMISSION_MODE,
+      effort: DEFAULT_EFFORT,
       maxIterations: MAX_ITERATIONS,
     };
   }
   if (!Array.isArray(cfg.providers)) cfg.providers = [];
-  if (!cfg.permissionMode) cfg.permissionMode = DEFAULT_PERMISSION_MODE;
+  cfg.permissionMode = normalizeMode(cfg.permissionMode) || DEFAULT_PERMISSION_MODE;
+  cfg.effort = normalizeEffort(cfg.effort) || DEFAULT_EFFORT;
   if (!cfg.maxIterations || cfg.maxIterations < 1) cfg.maxIterations = MAX_ITERATIONS;
   return cfg;
 }
@@ -58,7 +62,7 @@ function normalizeProvider(input) {
   if (!/^https?:\/\//.test(baseUrl)) throw new Error("baseUrl 必须以 http(s):// 开头");
   const model = String(input.model || "").trim();
   if (!model) throw new Error("必须指定模型名 (model)");
-  return {
+  const prov = {
     id: input.id || newProviderId(),
     name: String(input.name || model).trim() || model,
     protocol,
@@ -66,6 +70,10 @@ function normalizeProvider(input) {
     apiKey: String(input.apiKey || "").trim(),
     model,
   };
+  if (input.supportsReasoning !== undefined) {
+    prov.supportsReasoning = Boolean(input.supportsReasoning);
+  }
+  return prov;
 }
 
 function addProvider(input) {
@@ -126,11 +134,17 @@ function publicConfig() {
   };
 }
 
-function setOptions({ permissionMode, maxIterations }) {
+function setOptions({ permissionMode, effort, maxIterations }) {
   const cfg = load();
   if (permissionMode !== undefined) {
-    if (!["ask", "yolo"].includes(permissionMode)) throw new Error("permissionMode 只能是 ask | yolo");
-    cfg.permissionMode = permissionMode;
+    const normalized = normalizeMode(permissionMode);
+    if (!normalized) throw new Error(`permissionMode 只能是 ${MODES.join(" | ")} (兼容 yolo)`);
+    cfg.permissionMode = normalized;
+  }
+  if (effort !== undefined) {
+    const normalizedEffort = normalizeEffort(effort);
+    if (!normalizedEffort) throw new Error(`effort 只能是 ${EFFORTS.join(" | ")}`);
+    cfg.effort = normalizedEffort;
   }
   if (maxIterations !== undefined) {
     const n = Number(maxIterations);
@@ -142,6 +156,7 @@ function setOptions({ permissionMode, maxIterations }) {
 }
 
 module.exports = {
+  DEFAULT_PERMISSION_MODE, DEFAULT_EFFORT,
   load, save, configPath,
   addProvider, removeProvider, setDefaultProvider,
   getProviders, getDefaultProvider, getProvider,
