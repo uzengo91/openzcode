@@ -85,21 +85,24 @@
 
       <footer id="composer-wrap">
         <div id="toast-zone"></div>
+        <div id="queue-bar" class="queue-bar hidden" aria-live="polite"></div>
         <div id="composer" class="composer card">
           <textarea id="input" rows="1" placeholder="描述任务… (Enter 发送, Shift+Enter 换行)"></textarea>
           <div class="composer-toolbar">
             <div class="tb-left">
-              <select id="mode-select" class="tb-select" title="权限模式: plan 先规划后执行 / ask 危险操作需批准 / yolo 自动放行">
-                <option value="ask">🛡 完全访问</option>
+              <select id="mode-select" class="tb-select" title="权限模式: plan 计划模式 / ask 变更前确认 / auto 工作区自主 / full 完全访问">
                 <option value="plan">📋 计划模式</option>
-                <option value="yolo">⚡ 自动放行</option>
+                <option value="ask" selected>🛡 变更前确认</option>
+                <option value="auto">⚙ 工作区自主</option>
+                <option value="full">⚡ 完全访问</option>
               </select>
               <select id="model-select" class="tb-select" title="模型"></select>
             </div>
             <div class="tb-right">
-              <select id="effort-select" class="tb-select" title="推理档位">
+              <select id="effort-select" class="tb-select" title="推理档位: low / medium / high">
                 <option value="low">🧠 低</option>
-                <option value="high" selected>🧠 最高</option>
+                <option value="medium">🧠 中</option>
+                <option value="high" selected>🧠 高</option>
               </select>
               <button id="btn-send" class="btn primary">发送</button>
               <button id="btn-stop" class="btn danger hidden">停止</button>
@@ -264,12 +267,20 @@
           <h3>权限模式</h3>
           <div class="perm-options">
             <label class="perm-option">
+              <input type="radio" name="perm" value="plan" />
+              <div><b>plan</b><span>先规划后执行，写操作会被拦截</span></div>
+            </label>
+            <label class="perm-option">
               <input type="radio" name="perm" value="ask" />
               <div><b>ask</b><span>bash / 写文件 / 编辑文件 等危险操作需要批准</span></div>
             </label>
             <label class="perm-option">
-              <input type="radio" name="perm" value="yolo" />
-              <div><b>yolo</b><span>自动放行全部工具（谨慎使用）</span></div>
+              <input type="radio" name="perm" value="auto" />
+              <div><b>auto</b><span>工作区内常规变更自主执行，高危操作仍需确认</span></div>
+            </label>
+            <label class="perm-option">
+              <input type="radio" name="perm" value="full" />
+              <div><b>full</b><span>完全访问，自动放行全部工具（谨慎使用）</span></div>
             </label>
           </div>
         </section>

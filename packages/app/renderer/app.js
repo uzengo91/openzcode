@@ -12,6 +12,13 @@ const state = {
   workspace: "",
   sessions: [],
   currentSession: null,
+  sessionMode: null,
+  sessionEffort: null,
+  queue: [],
+  autoDrain: true,
+  subscribedTopic: null,
+  lastProjEpoch: -1,
+  lastProjSeq: -1,
   items: [],           // transcript items: user | assistant | tool | perm
   liveText: "",        // streaming assistant text
   running: false,
@@ -21,6 +28,19 @@ const state = {
   settingsEditId: null,
   engineState: "starting",
 };
+
+function normalizeClientMode(mode) {
+  const v = String(mode || "").trim().toLowerCase();
+  if (v === "yolo") return "full";
+  if (v === "plan" || v === "ask" || v === "auto" || v === "full") return v;
+  return "ask";
+}
+
+function normalizeClientEffort(effort) {
+  const v = String(effort || "").trim().toLowerCase();
+  if (v === "low" || v === "medium" || v === "high") return v;
+  return "high";
+}
 
 /* ---------------- markdown-lite ---------------- */
 
@@ -399,12 +419,13 @@ async function ensureSession() {
   if (state.currentSession) return state.currentSession;
   const s = await rpc("session/create", { workspace: state.workspace });
   state.currentSession = s;
+  await subscribeSession(s.id);
   renderSessions();
   return s;
 }
 
 async function sendMessage(text) {
-  if (state.running) return;
+  const wasRunning = state.running;
   try {
     const session = await ensureSession();
     // custom slash commands (plugins / user / project) expand before sending
@@ -416,15 +437,32 @@ async function sendMessage(text) {
         toast(`命令 /${expanded.name} 已展开`, "info");
       }
     }
-    state.items = [];           // fresh render of this turn's flow
-    state.liveText = "";
-    state.running = true;
-    setComposerRunning(true);
+    if (!wasRunning) {
+      state.liveText = "";
+      state.running = true;
+      setComposerRunning(true);
+    }
     scheduleRender();
-    await rpc("session/send", { sessionId: session.id, text: prompt });
+    const ack = await rpc("v2/command", {
+      type: "sendText",
+      sessionId: session.id,
+      payload: {
+        text: prompt,
+        mode: normalizeClientMode(state.sessionMode || state.config?.permissionMode || "ask"),
+        effort: normalizeClientEffort(state.sessionEffort || state.config?.effort || "high"),
+      },
+    });
+    if (ack && (ack.status === "rejected" || ack.status === "failed")) {
+      throw new Error(ack.reason || `命令被拒绝 (${ack.status})`);
+    }
+    if (ack && ack.reason === "queued") {
+      toast("已加入排队", "info");
+    }
   } catch (e) {
-    state.running = false;
-    setComposerRunning(false);
+    if (!wasRunning) {
+      state.running = false;
+      setComposerRunning(false);
+    }
     toast(`发送失败: ${e.message}`);
   }
 }
@@ -450,6 +488,11 @@ async function openSession(id) {
     setComposerRunning(state.running);
     state.items = [];
     state.liveText = "";
+    state.sessionMode = session.mode ? normalizeClientMode(session.mode) : null;
+    state.sessionEffort = session.effort ? normalizeClientEffort(session.effort) : null;
+    state.queue = [];
+    renderQueueBar();
+    syncToolbar();
     for (const m of msgs) {
       if (m.role === "user") {
         state.items.push({ kind: "user", id: m.id, text: (m.parts || []).map((p) => p.text || "").join("") });
@@ -475,6 +518,7 @@ async function openSession(id) {
     }
     $("#session-title").textContent = session.title || "会话";
     renderTodos(await rpc("session/todos", { sessionId: id }).catch(() => []));
+    await subscribeSession(id);
     renderSessions();
     scheduleRender();
   } catch (e) { toast(`打开会话失败: ${e.message}`); }
@@ -487,10 +531,15 @@ async function newSession() {
   state.items = [];
   state.liveText = "";
   state.running = false;
+  state.sessionMode = null;
+  state.sessionEffort = null;
+  state.queue = [];
   setComposerRunning(false);
+  renderQueueBar();
   $("#session-title").textContent = s.title;
   $("#usage-badge").classList.add("hidden");
   renderTodos([]);
+  await subscribeSession(s.id);
   refreshSessions();
   scheduleRender();
   $("#input").focus();
@@ -531,8 +580,213 @@ function renderTodos(items) {
 }
 
 function setComposerRunning(running) {
-  $("#btn-send").classList.toggle("hidden", running);
-  $("#btn-stop").classList.toggle("hidden", !running);
+  const sendBtn = $("#btn-send");
+  const stopBtn = $("#btn-stop");
+  const input = $("#input");
+  if (sendBtn) {
+    sendBtn.classList.remove("hidden");
+    sendBtn.textContent = running ? "排队" : "发送";
+  }
+  if (stopBtn) stopBtn.classList.toggle("hidden", !running);
+  if (input) {
+    input.placeholder = running
+      ? "运行中，输入消息将加入队列… (Enter 排队, Shift+Enter 换行)"
+      : "描述任务… (Enter 发送, Shift+Enter 换行)";
+  }
+}
+
+function renderQueueBar() {
+  const bar = $("#queue-bar");
+  if (!bar) return;
+  const list = Array.isArray(state.queue) ? state.queue : [];
+  if (!list.length) {
+    bar.classList.add("hidden");
+    bar.textContent = "";
+    return;
+  }
+  bar.classList.remove("hidden");
+  bar.textContent = "";
+  const head = document.createElement("div");
+  head.className = "queue-bar-head";
+  head.textContent = `排队中 (${list.length})`;
+  bar.appendChild(head);
+
+  const sessionId = state.currentSession?.id;
+  for (const item of list) {
+    const row = document.createElement("div");
+    row.className = "queue-item";
+    const textEl = document.createElement("span");
+    textEl.className = "q-text";
+    textEl.textContent = item.text || "";
+    textEl.title = item.text || "";
+    const nowBtn = document.createElement("button");
+    nowBtn.className = "icon-btn q-now";
+    nowBtn.title = "立即插队发送";
+    nowBtn.textContent = "↥";
+    nowBtn.addEventListener("click", async () => {
+      if (!sessionId || !item.id) return;
+      try {
+        await rpc("v2/command", { type: "sendQueuedNow", sessionId, payload: { itemId: item.id } });
+      } catch (e) { toast(`插队失败: ${e.message}`); }
+    });
+    const delBtn = document.createElement("button");
+    delBtn.className = "icon-btn q-del";
+    delBtn.title = "移除";
+    delBtn.textContent = "✕";
+    delBtn.addEventListener("click", async () => {
+      if (!sessionId || !item.id) return;
+      try {
+        await rpc("v2/command", { type: "deleteQueueItem", sessionId, payload: { itemId: item.id } });
+      } catch (e) { toast(`移除失败: ${e.message}`); }
+    });
+    row.appendChild(textEl);
+    row.appendChild(nowBtn);
+    row.appendChild(delBtn);
+    bar.appendChild(row);
+  }
+}
+
+function syncToolbar() {
+  const modeSelect = $("#mode-select");
+  const effortSelect = $("#effort-select");
+  const modelSelect = $("#model-select");
+  const chip = $("#permission-mode-chip");
+
+  const effectiveMode = normalizeClientMode(
+    (state.currentSession && state.sessionMode) || state.config?.permissionMode || "ask"
+  );
+  const effectiveEffort = normalizeClientEffort(
+    (state.currentSession && state.sessionEffort) || state.config?.effort || "high"
+  );
+
+  if (modeSelect) modeSelect.value = effectiveMode;
+  if (effortSelect) effortSelect.value = effectiveEffort;
+  if (chip) {
+    chip.textContent = effectiveMode;
+    chip.className = "chip " + effectiveMode;
+  }
+  document.querySelectorAll('input[name="perm"]').forEach((r) => {
+    r.checked = r.value === effectiveMode;
+  });
+
+  if (modelSelect) {
+    modelSelect.textContent = "";
+    for (const p of state.config?.providers || []) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = `${p.name} · ${p.model}`;
+      if (p.id === state.config?.defaultProviderId) opt.selected = true;
+      modelSelect.appendChild(opt);
+    }
+  }
+}
+
+function applySessionSnapshot(snap) {
+  if (!snap || typeof snap !== "object") return;
+  const sessionId = state.currentSession?.id;
+  if (sessionId && snap.sessionId && snap.sessionId !== sessionId) return;
+  if (typeof snap.logEpoch === "number" && typeof snap.seq === "number") {
+    if (snap.logEpoch < state.lastProjEpoch) return;
+    if (snap.logEpoch === state.lastProjEpoch && snap.seq < state.lastProjSeq) return;
+    state.lastProjEpoch = snap.logEpoch;
+    state.lastProjSeq = snap.seq;
+  }
+  if (snap.mode) state.sessionMode = normalizeClientMode(snap.mode);
+  if (snap.effort) state.sessionEffort = normalizeClientEffort(snap.effort);
+  if (Array.isArray(snap.queue)) state.queue = snap.queue;
+  if (typeof snap.autoDrain === "boolean") state.autoDrain = snap.autoDrain;
+  if (typeof snap.phase === "string" && sessionId) {
+    const isRunning = snap.phase === "running" || snap.phase === "waiting_interaction" || snap.phase === "compacting";
+    state.running = isRunning;
+    if (isRunning) state.runningSessions.add(sessionId);
+    else state.runningSessions.delete(sessionId);
+    setComposerRunning(isRunning);
+  }
+  renderQueueBar();
+  syncToolbar();
+}
+
+function handleProjectionFrame(frame) {
+  if (!frame || typeof frame !== "object") return;
+  const sessionId = state.currentSession?.id;
+  if (!sessionId) return;
+  if (frame.topic !== `conversation:${sessionId}`) return;
+
+  if (frame.type === "snapshot" && frame.snapshot) {
+    applySessionSnapshot({
+      ...frame.snapshot,
+      logEpoch: frame.logEpoch,
+      seq: frame.seq,
+    });
+    return;
+  }
+
+  if (frame.type === "delta" && Array.isArray(frame.ops)) {
+    if (typeof frame.logEpoch === "number" && typeof frame.toSeq === "number") {
+      if (frame.logEpoch < state.lastProjEpoch) return;
+      if (frame.logEpoch === state.lastProjEpoch && frame.toSeq <= state.lastProjSeq) return;
+      state.lastProjEpoch = frame.logEpoch;
+      state.lastProjSeq = frame.toSeq;
+    }
+    let toolbarDirty = false;
+    let queueDirty = false;
+    for (const op of frame.ops) {
+      if (!op || typeof op !== "object") continue;
+      if (op.op === "config_set") {
+        if (op.mode !== undefined) {
+          state.sessionMode = normalizeClientMode(op.mode);
+          toolbarDirty = true;
+        }
+        if (op.effort !== undefined) {
+          state.sessionEffort = normalizeClientEffort(op.effort);
+          toolbarDirty = true;
+        }
+      } else if (op.op === "queue_set" && Array.isArray(op.queue)) {
+        state.queue = op.queue;
+        queueDirty = true;
+      } else if (op.op === "auto_drain_set") {
+        state.autoDrain = Boolean(op.enabled);
+        queueDirty = true;
+      } else if (op.op === "phase" && typeof op.phase === "string") {
+        const isRunning = op.phase === "running" || op.phase === "waiting_interaction" || op.phase === "compacting";
+        state.running = isRunning;
+        if (isRunning) state.runningSessions.add(sessionId);
+        else state.runningSessions.delete(sessionId);
+        setComposerRunning(isRunning);
+      }
+    }
+    if (queueDirty) renderQueueBar();
+    if (toolbarDirty) syncToolbar();
+  }
+}
+
+async function subscribeSession(sessionId) {
+  const nextTopic = sessionId ? `conversation:${sessionId}` : null;
+  if (state.subscribedTopic && state.subscribedTopic !== nextTopic) {
+    const prev = state.subscribedTopic;
+    state.subscribedTopic = null;
+    rpc("v2/unsubscribe", { topic: prev }).catch(() => {});
+  }
+  state.lastProjEpoch = -1;
+  state.lastProjSeq = -1;
+  if (!nextTopic) {
+    state.sessionMode = null;
+    state.sessionEffort = null;
+    state.queue = [];
+    state.autoDrain = true;
+    renderQueueBar();
+    syncToolbar();
+    return;
+  }
+  state.subscribedTopic = nextTopic;
+  try {
+    const res = await rpc("v2/subscribe", { topic: nextTopic });
+    if (state.currentSession?.id === sessionId && res?.snapshot) {
+      applySessionSnapshot(res.snapshot);
+    }
+  } catch {
+    // Ignore if session projection is not yet available (e.g. engine restarting).
+  }
 }
 
 function toast(msg, cls = "") {
@@ -817,9 +1071,7 @@ async function loadConfig() {
   state.provider = def || null;
   $("#provider-name").textContent = def ? `${def.name} · ${def.model}` : "未配置模型 — 点击 ⚙";
   $("#model-badge").textContent = def ? `${def.model}` : "未配置模型";
-  const chip = $("#permission-mode-chip");
-  chip.textContent = state.config.permissionMode;
-  chip.className = "chip " + state.config.permissionMode;
+  syncToolbar();
   renderSettings();
 }
 
@@ -849,7 +1101,10 @@ function renderSettings() {
     list.appendChild(el);
   }
 
-  document.querySelectorAll('input[name="perm"]').forEach((r) => { r.checked = r.value === cfg.permissionMode; });
+  const effectiveMode = normalizeClientMode(
+    (state.currentSession && state.sessionMode) || cfg.permissionMode || "ask"
+  );
+  document.querySelectorAll('input[name="perm"]').forEach((r) => { r.checked = r.value === effectiveMode; });
 
   const about = $("#about-line");
   if (about) about.textContent = `OpenZCode MVP — CLI + Electron App · app-server over stdio JSON-RPC · workspace: ${state.workspace}`;
@@ -984,45 +1239,67 @@ function bindHooksModal() {
 function bindComposerToolbar() {
   const modeSelect = $("#mode-select");
   modeSelect.addEventListener("change", async () => {
-    const v = modeSelect.value;
-    if (v === "plan") {
-      // plan is a client hint: we just toast; actual plan flow uses EnterPlanMode tool.
-      // Persisted mode remains ask/yolo for safety gating.
-      toast("计划模式: 对话里说"先规划"或让模型 EnterPlanMode; 写操作将被拦截", "info");
-      return;
+    const mode = normalizeClientMode(modeSelect.value);
+    try {
+      if (state.currentSession?.id) {
+        const ack = await rpc("v2/command", {
+          type: "switchMode",
+          sessionId: state.currentSession.id,
+          payload: { mode },
+        });
+        if (ack && (ack.status === "rejected" || ack.status === "failed")) {
+          throw new Error(ack.reason || `切换模式失败 (${ack.status})`);
+        }
+        state.sessionMode = mode;
+        state.currentSession.mode = mode;
+        syncToolbar();
+      } else {
+        state.config = await rpc("config/setOptions", { permissionMode: mode });
+        await loadConfig();
+      }
+    } catch (e) {
+      toast(`切换模式失败: ${e.message}`);
+      syncToolbar();
     }
-    await rpc("config/setOptions", { permissionMode: v }).catch(() => {});
-    await loadConfig();
   });
-  // reflect config on open
-  const syncMode = () => {
-    const pm = state.config?.permissionMode || "ask";
-    modeSelect.value = pm === "yolo" ? "yolo" : "ask";
-  };
-  const origLoadConfig = loadConfig;
-  loadConfig = async function () { await origLoadConfig(); syncMode(); };
 
   const modelSelect = $("#model-select");
-  const fillModels = () => {
-    modelSelect.textContent = "";
-    for (const p of state.config?.providers || []) {
-      const opt = document.createElement("option");
-      opt.value = p.id;
-      opt.textContent = `${p.name} · ${p.model}`;
-      if (p.id === state.config?.defaultProviderId) opt.selected = true;
-      modelSelect.appendChild(opt);
-    }
-  };
-  const origLoadConfig2 = loadConfig;
-  loadConfig = async function () { await origLoadConfig2(); fillModels(); };
   modelSelect.addEventListener("change", async () => {
     if (modelSelect.value) {
-      await rpc("config/setDefaultProvider", { idOrName: modelSelect.value }).catch(() => {});
-      await loadConfig();
+      try {
+        await rpc("config/setDefaultProvider", { idOrName: modelSelect.value });
+        await loadConfig();
+      } catch (e) {
+        toast(`切换模型失败: ${e.message}`);
+        syncToolbar();
+      }
     }
   });
-  $("#effort-select").addEventListener("change", (e) => {
-    toast(`推理档位: ${e.target.value === "low" ? "低(更快更省)" : "最高(更深推理)"} — 将随下次请求生效`, "info");
+
+  const effortSelect = $("#effort-select");
+  effortSelect.addEventListener("change", async () => {
+    const effort = normalizeClientEffort(effortSelect.value);
+    try {
+      if (state.currentSession?.id) {
+        const ack = await rpc("v2/command", {
+          type: "setEffort",
+          sessionId: state.currentSession.id,
+          payload: { effort },
+        });
+        if (ack && (ack.status === "rejected" || ack.status === "failed")) {
+          throw new Error(ack.reason || `切换推理档位失败 (${ack.status})`);
+        }
+        state.sessionEffort = effort;
+        state.currentSession.effort = effort;
+        syncToolbar();
+      } else {
+        state.config = await rpc("config/setOptions", { effort });
+        await loadConfig();
+      }
+    } catch (e) {
+      toast(`切换推理档位失败: ${e.message}`);
+      syncToolbar();
+    }
   });
 }
 
@@ -1053,7 +1330,7 @@ function bindEvents() {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       const text = input.value.trim();
-      if (text && !state.running) { input.value = ""; autoGrow(); sendMessage(text); }
+      if (text) { input.value = ""; autoGrow(); sendMessage(text); }
     }
   });
   input.addEventListener("input", autoGrow);
@@ -1061,7 +1338,7 @@ function bindEvents() {
 
   $("#btn-send").addEventListener("click", () => {
     const text = input.value.trim();
-    if (text && !state.running) { input.value = ""; autoGrow(); sendMessage(text); }
+    if (text) { input.value = ""; autoGrow(); sendMessage(text); }
   });
   $("#btn-stop").addEventListener("click", stopSession);
 
@@ -1083,8 +1360,26 @@ function bindEvents() {
 
   document.querySelectorAll('input[name="perm"]').forEach((r) =>
     r.addEventListener("change", async () => {
-      state.config = await rpc("config/setOptions", { permissionMode: r.value });
-      await loadConfig();
+      const mode = normalizeClientMode(r.value);
+      try {
+        if (state.currentSession?.id) {
+          const ack = await rpc("v2/command", {
+            type: "switchMode",
+            sessionId: state.currentSession.id,
+            payload: { mode },
+          });
+          if (ack && (ack.status === "rejected" || ack.status === "failed")) {
+            throw new Error(ack.reason || `切换模式失败 (${ack.status})`);
+          }
+          state.sessionMode = mode;
+          state.currentSession.mode = mode;
+        }
+        state.config = await rpc("config/setOptions", { permissionMode: mode });
+        await loadConfig();
+      } catch (e) {
+        toast(`切换模式失败: ${e.message}`);
+        syncToolbar();
+      }
     })
   );
 
@@ -1096,14 +1391,22 @@ function bindEvents() {
       $("#workspace-path").title = r.picked;
       state.currentSession = null;
       state.items = [];
+      state.liveText = "";
+      state.running = false;
+      state.runningSessions.clear();
+      setComposerRunning(false);
+      await subscribeSession(null);
       $("#session-title").textContent = "新会话";
       renderTodos([]);
       scheduleRender();
       await refreshSessions();
-      toast("已切换工作目录，引擎已重启", "info");
+      toast("已切换工作目录", "info");
     }
   });
 
+  if (window.openzcode.onProjection) {
+    window.openzcode.onProjection(handleProjectionFrame);
+  }
   window.openzcode.onEvent(handleSessionEvent);
   window.openzcode.onStatus(async (s) => {
     setEngineStatus(s);
@@ -1115,6 +1418,11 @@ function bindEvents() {
   if (window.openzcode.onMcpStatus) {
     window.openzcode.onMcpStatus(() => {
       if (!$("#settings-modal").classList.contains("hidden")) loadExtensions();
+    });
+  }
+  if (window.openzcode.onAutomationStatus) {
+    window.openzcode.onAutomationStatus(() => {
+      if (!$("#automations-modal").classList.contains("hidden")) loadAutomations();
     });
   }
 }

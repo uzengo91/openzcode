@@ -1,125 +1,305 @@
-// Agent process manager (the "host" layer): spawns the CLI bundle in
-// app-server mode using the Electron binary itself as Node
-// (ELECTRON_RUN_AS_NODE=1), one process per workspace — the same topology as
-// the reference architecture. Owns the JSON-RPC client over stdio and
-// reconnects with backoff if the engine crashes.
+// Thin desktop host adapter built on @openzcode/host and @openzcode/shared v2.0.
+// Manages workspace-scoped CLI app-server processes via WorkspaceProcessPool
+// (reference-counted keep-warm leases so switching directories does not kill
+// the previous engine), dispatches platform/v2/legacy RPCs, and forwards
+// runtime notifications to the Electron main process.
 "use strict";
 
-const { spawn } = require("node:child_process");
-const path = require("node:path");
-const fs = require("node:fs");
-
-// monorepo layout requires ../../cli/src/rpc/jsonrpc; the release zip ships a
-// copy of that module at ./jsonrpc.js (see scripts/package-release.mjs)
-let createRpc;
-try { createRpc = require("./jsonrpc").createRpc; }
-catch { createRpc = require("../../cli/src/rpc/jsonrpc").createRpc; }
-
-const CLI_BUNDLE = path.join(__dirname, "..", "..", "cli", "dist", "openzcode.cjs");
-
-class AgentProcessManager {
-  constructor({ onEvent, onStatus }) {
-    this.onEvent = onEvent;     // (method, params) => void
-    this.onStatus = onStatus;   // (status) => void
-    this.proc = null;
-    this.rpc = null;
-    this.workspace = null;
-    this.restartAttempts = 0;
-    this.stopping = false;
-    this.ready = false;
-  }
-
-  cliPath() {
-    // 1) repo layout:  packages/app/host → packages/cli/dist/openzcode.cjs
-    // 2) release zip:  openzcode/app/host → openzcode/openzcode.cjs
-    // 3) packaged app: Resources/openzcode.cjs
-    const candidates = [
-      CLI_BUNDLE,
-      path.join(__dirname, "..", "..", "openzcode.cjs"),
-      path.join(process.resourcesPath || "", "openzcode.cjs"),
-    ];
-    for (const p of candidates) {
-      try { if (p && fs.existsSync(p)) return p; } catch {}
+function loadHost() {
+  try {
+    return require("@openzcode/host");
+  } catch (err) {
+    if (err && err.code === "MODULE_NOT_FOUND") {
+      return require("../../host");
     }
-    return CLI_BUNDLE;
-  }
-
-  async start(workspace) {
-    this.workspace = workspace;
-    this.stopping = false;
-    await this.spawnEngine();
-    return this.rpc.request("initialize", { workspace }, { timeoutMs: 15000 });
-  }
-
-  async spawnEngine() {
-    this.killChild();
-    try { fs.mkdirSync(this.workspace, { recursive: true }); } catch {}
-    const bin = process.execPath; // Electron binary itself
-    const args = [this.cliPath(), "app-server", "--stdio"];
-    const env = {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: "1",
-      OPENZCODE_WORKSPACE: this.workspace,
-    };
-    this.proc = spawn(bin, args, { cwd: this.workspace, env, stdio: ["pipe", "pipe", "pipe"] });
-    this.ready = false;
-    this.onStatus({ state: "starting", pid: this.proc.pid });
-
-    this.proc.stderr.on("data", (d) => console.error(`[openzcode-cli] ${d}`.trimEnd()));
-    this.proc.on("error", (err) => {
-      console.error("engine spawn error:", err.message);
-      this.ready = false;
-      this.onStatus({ state: "error", message: `引擎启动失败: ${err.message}` });
-    });
-
-    this.proc.on("exit", (code, signal) => {
-      this.ready = false;
-      this.onStatus({ state: this.stopping ? "stopped" : "crashed", code, signal });
-      if (!this.stopping && this.restartAttempts < 5) {
-        const delay = Math.min(1000 * 2 ** this.restartAttempts, 10000);
-        this.restartAttempts++;
-        this.onStatus({ state: "restarting", attempt: this.restartAttempts, delay });
-        setTimeout(() => {
-          if (!this.stopping) this.spawnEngine().catch(() => {});
-        }, delay);
-      }
-    });
-
-    this.rpc = createRpc({ input: this.proc.stdout, output: this.proc.stdin });
-    // Forward CLI notifications (session/event, mcp/status …) to the UI layer.
-    this.rpc.on("session/event", (params) => this.onEvent("session/event", params));
-    this.rpc.on("mcp/status", (params) => this.onEvent("mcp/status", params));
-
-    await this.rpc.request("initialize", { workspace: this.workspace }, { timeoutMs: 15000 });
-    this.ready = true;
-    this.restartAttempts = 0;
-    this.onStatus({ state: "ready", pid: this.proc.pid });
-  }
-
-  killChild() {
-    if (this.proc) {
-      try { this.proc.removeAllListeners("exit"); } catch {}
-      try { this.proc.kill("SIGTERM"); } catch {}
-      setTimeout(() => { try { this.proc && this.proc.kill("SIGKILL"); } catch {} }, 1500);
-      this.proc = null;
-    }
-  }
-
-  async setWorkspace(workspace) {
-    if (workspace === this.workspace && this.ready) return;
-    this.workspace = workspace;
-    await this.spawnEngine();
-  }
-
-  rpcCall(method, params) {
-    if (!this.rpc || !this.ready) return Promise.reject(new Error("CLI 引擎尚未就绪，请稍候"));
-    return this.rpc.request(method, params, { timeoutMs: 120000 });
-  }
-
-  shutdown() {
-    this.stopping = true;
-    this.killChild();
+    throw err;
   }
 }
 
-module.exports = { AgentProcessManager };
+function loadShared() {
+  try {
+    return require("@openzcode/shared");
+  } catch (err) {
+    if (err && err.code === "MODULE_NOT_FOUND") {
+      return require("../../shared");
+    }
+    throw err;
+  }
+}
+
+const { WorkspaceProcessPool, createPlatformService } = loadHost();
+const {
+  UNIFIED_PROTOCOL_VERSION,
+  PLATFORM_METHOD_SET,
+  TOPICS,
+  createLocalScope,
+  workspaceKey: computeWorkspaceKey,
+  normalizeMode,
+  normalizeEffort,
+} = loadShared();
+
+const FORWARDED_NOTIFICATIONS = Object.freeze([
+  "v2/projection",
+  "session/event",
+  "mcp/status",
+  "automation/status",
+  "engine/log",
+]);
+const FORWARDED_NOTIFICATION_SET = new Set(FORWARDED_NOTIFICATIONS);
+
+const DEFAULT_RPC_TIMEOUT_MS = 120_000;
+
+class AgentProcessManager {
+  constructor({ onEvent, onStatus, onProjection, poolOptions } = {}) {
+    this.onEvent = typeof onEvent === "function" ? onEvent : () => {};
+    this.onStatus = typeof onStatus === "function" ? onStatus : () => {};
+    this.onProjection = typeof onProjection === "function" ? onProjection : null;
+
+    this.protocolVersion = UNIFIED_PROTOCOL_VERSION;
+    this.workspace = null;
+    this.workspaceKey = "";
+    this.ready = false;
+    this.stopping = false;
+    this.currentLease = null;
+    this.platformService = null;
+    this._switchSeq = 0;
+    this._shutdownPromise = null;
+
+    const opts = poolOptions && typeof poolOptions === "object" ? poolOptions : {};
+    const {
+      handleOptions = {},
+      onEvent: poolOnEvent,
+      onStatus: poolOnStatus,
+      ...restPoolOptions
+    } = opts;
+
+    const mergedHandleOptions = {
+      requestTimeoutMs: DEFAULT_RPC_TIMEOUT_MS,
+      ...handleOptions,
+      forwardStderrAsEngineLog:
+        handleOptions.forwardStderrAsEngineLog !== undefined
+          ? handleOptions.forwardStderrAsEngineLog
+          : true,
+      onStderr:
+        typeof handleOptions.onStderr === "function"
+          ? handleOptions.onStderr
+          : (text) => console.error(`[openzcode-cli] ${text}`),
+    };
+
+    this.pool = new WorkspaceProcessPool({
+      ...restPoolOptions,
+      handleOptions: mergedHandleOptions,
+      onEvent: (wsKey, method, params) => {
+        if (typeof poolOnEvent === "function") poolOnEvent(wsKey, method, params);
+        this._handlePoolEvent(wsKey, method, params);
+      },
+      onStatus: (wsKey, status) => {
+        if (typeof poolOnStatus === "function") poolOnStatus(wsKey, status);
+        this._handlePoolStatus(wsKey, status);
+      },
+    });
+  }
+
+  get proc() {
+    return this.currentLease?.handle?.proc || null;
+  }
+
+  get rpc() {
+    return this.currentLease?.handle?.rpc || null;
+  }
+
+  _handlePoolEvent(wsKey, method, params) {
+    if (!FORWARDED_NOTIFICATION_SET.has(method)) return;
+    if (!this.workspaceKey || wsKey !== this.workspaceKey) return;
+    if (method === "v2/projection" && this.onProjection) {
+      this.onProjection(params);
+    }
+    this.onEvent(method, params);
+  }
+
+  _handlePoolStatus(wsKey, status) {
+    if (!this.workspaceKey || wsKey !== this.workspaceKey) return;
+    this.ready = status?.state === "ready";
+    this.onStatus(status);
+  }
+
+  _getPlatformService() {
+    if (!this.workspace) {
+      throw new Error("工作目录尚未就绪");
+    }
+    if (!this.platformService || this._platformWorkspace !== this.workspace) {
+      this.platformService = createPlatformService({ workspacePath: this.workspace });
+      this._platformWorkspace = this.workspace;
+    }
+    return this.platformService;
+  }
+
+  _requireLease() {
+    const lease = this.currentLease;
+    if (!lease || !lease.handle || !lease.handle.isReady) {
+      throw new Error("CLI 引擎尚未就绪，请稍候");
+    }
+    return lease;
+  }
+
+  async _acquireWorkspace(workspace) {
+    const scope = createLocalScope(workspace);
+    const key = computeWorkspaceKey(scope);
+    if (!key) {
+      throw new TypeError("workspace must be a non-empty path");
+    }
+
+    if (
+      this.currentLease &&
+      this.currentLease.workspaceKey === key &&
+      this.currentLease.handle &&
+      this.currentLease.handle.isReady
+    ) {
+      this.stopping = false;
+      this.ready = true;
+      return this.currentLease.handle.initializeResult;
+    }
+
+    const seq = ++this._switchSeq;
+    const prevLease = this.currentLease;
+    const prevWorkspace = this.workspace;
+    const prevWorkspaceKey = this.workspaceKey;
+    const prevReady = this.ready;
+    const wasWarm = this.pool.has(scope);
+
+    this.stopping = false;
+    this.workspace = scope.workspacePath;
+    this.workspaceKey = key;
+    this.ready = false;
+
+    let lease;
+    try {
+      lease = await this.pool.acquire(scope);
+    } catch (err) {
+      if (seq === this._switchSeq && prevLease) {
+        this.workspace = prevWorkspace;
+        this.workspaceKey = prevWorkspaceKey;
+        this.ready = prevReady;
+      }
+      throw err;
+    }
+
+    if (seq !== this._switchSeq || this.stopping) {
+      lease.release();
+      return null;
+    }
+
+    this.currentLease = lease;
+    this.workspace = lease.scope.workspacePath;
+    this.workspaceKey = lease.workspaceKey;
+    this.ready = Boolean(lease.handle && lease.handle.isReady);
+    this.platformService = createPlatformService({ workspacePath: this.workspace });
+    this._platformWorkspace = this.workspace;
+
+    if (prevLease && prevLease !== lease) {
+      // Release old lease so WorkspaceProcessPool keeps it warm for keepWarmMs.
+      prevLease.release();
+    }
+
+    if (wasWarm && this.ready) {
+      this.onStatus({
+        state: "ready",
+        pid: lease.handle.pid,
+        workspaceKey: this.workspaceKey,
+        reused: true,
+      });
+    }
+
+    return lease.handle.initializeResult;
+  }
+
+  async start(workspace) {
+    return this._acquireWorkspace(workspace);
+  }
+
+  async setWorkspace(workspace) {
+    return this._acquireWorkspace(workspace);
+  }
+
+  rpcCall(method, params = {}) {
+    const safeParams = params && typeof params === "object" ? params : {};
+
+    if (PLATFORM_METHOD_SET.has(method)) {
+      try {
+        // Always pin platform calls to the active workspace to block workspacePath overrides.
+        return this._getPlatformService().call(method, {
+          ...safeParams,
+          workspacePath: this.workspace,
+        });
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+
+    let lease;
+    try {
+      lease = this._requireLease();
+    } catch (err) {
+      return Promise.reject(err);
+    }
+
+    if (method === "v2/command") {
+      return lease.sessionLayer.sendCommand(safeParams);
+    }
+    if (method === "v2/subscribe") {
+      return lease.sessionLayer.subscribe(params);
+    }
+    if (method === "v2/unsubscribe") {
+      const topic =
+        typeof params === "string"
+          ? params
+          : safeParams.topic || (safeParams.sessionId ? TOPICS.conversationTopic(safeParams.sessionId) : "");
+      return lease.sessionLayer.unsubscribe(topic);
+    }
+    if (method === "v2/snapshot") {
+      const target = typeof params === "string" ? params : safeParams.topic || safeParams.sessionId;
+      return lease.handle.snapshot(target);
+    }
+
+    let nextParams = safeParams;
+    if (method === "config/setOptions") {
+      nextParams = { ...safeParams };
+      if (nextParams.permissionMode !== undefined) {
+        const normalized = normalizeMode(nextParams.permissionMode);
+        if (normalized) nextParams.permissionMode = normalized;
+      }
+      if (nextParams.effort !== undefined) {
+        const normalized = normalizeEffort(nextParams.effort);
+        if (normalized) nextParams.effort = normalized;
+      }
+    }
+
+    return lease.handle.request(method, nextParams);
+  }
+
+  shutdown() {
+    if (this._shutdownPromise) return this._shutdownPromise;
+    this.stopping = true;
+    this._switchSeq += 1;
+    this.ready = false;
+
+    const lease = this.currentLease;
+    this.currentLease = null;
+
+    // Trigger shutdownAll() first so _shuttingDown is set before lease.release()
+    // and no transient keep-warm timer is scheduled.
+    const promise = this.pool.shutdownAll().finally(() => {
+      this._shutdownPromise = null;
+    });
+    if (lease) {
+      try {
+        lease.release();
+      } catch {}
+    }
+
+    this._shutdownPromise = promise;
+    return promise;
+  }
+}
+
+module.exports = { AgentProcessManager, FORWARDED_NOTIFICATIONS };
