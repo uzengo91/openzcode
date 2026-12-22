@@ -1,20 +1,28 @@
-# PLAN-M0 · 基座与跑通「OpenZCode = Codex 内核 × GLM 端点」✅状态见文末
+> **历史归档（2026-12-22）· 已被 Direction A 取代**
+>
+> 本文档记录的是早先尝试的「vendored Rust 内核 + Node 侧车」阶段计划，**已正式归档并停用**。
+> 仓库现已收敛到 **Direction A：统一 TS/Node 单内核**（三层隔离：`packages/shared` → `packages/cli` → `packages/host` → `packages/app` / 后续 `packages/server` + `packages/ui`），相关旧内核、侧车、桥接文件及 Rust CI 已从仓库移除。
+> 当前权威文档见 [docs/architecture.md](docs/architecture.md) 与 [ROADMAP-V2.md](ROADMAP-V2.md)。
+
+---
+
+# PLAN-M0 · 基座与跑通「OpenZCode = 历史 Rust 内核 × GLM 端点」（已归档）
 
 > 依赖：无。并行线：A=vendor+branding（串行主干）、B=CI/打包（可并行）、C=GLM 适配验证（依赖 A 完成 vendor）。
 
 | # | 任务 | 线 | 要点 | 验收标准 |
 |---|---|---|---|---|
-| 0.1 | vendor fork | A | `kernel/` 目录放 codex 上游快照（浅历史+upstream remote 说明文档 REBASE.md）；保留上游 LICENSE/NOTICE 至 kernel/ | `ls kernel/codex-rs/Cargo.toml` 存在；REBASE.md 说明同步流程 |
-| 0.2 | oz-branding | A | 顶层 launcher：`bin/openzcode`(sh)+`bin/openzcode.cmd`，转发到 kernel 产出的二进制；`--version` 输出 OpenZCode 风格；默认 HOME 数据目录文档化 | `openzcode --version` 有 OpenZCode 字样 |
+| 0.1 | vendor fork | A | 历史 `kernel` 目录放上游快照（浅历史+upstream remote 说明文档 REBASE.md）；保留上游 LICENSE/NOTICE | Cargo 清单存在；REBASE.md 说明同步流程 |
+| 0.2 | oz-branding | A | 顶层 launcher：`bin/openzcode`(sh)+`bin/openzcode.cmd`，转发到历史构建产物；`--version` 输出 OpenZCode 风格；默认 HOME 数据目录文档化 | `openzcode --version` 有 OpenZCode 字样 |
 | 0.3 | GLM 内置 provider 配置 | A | `config.toml` 模板 + 文档：`model_providers.glm = { base_url, wire_api="chat", env_key }`；阿里云 MaaS 示例直接可复制；提供 `openzcode provider add` 等价=直接编辑 config 的引导 | 用 GLM-5.3-Flash 真实端点完成一次「读文件+bash+写文件」任务 |
-| 0.4 | TUI 中文换肤 | A | codex-tui banner/提示中文化（仅文案表/常量，不动逻辑） | TUI 启动横幅为中文 OpenZCode |
-| 0.5 | cargo CI + Release | B | ci.yml 增加 kernel job：cargo build+clippy+test（ubuntu 门禁）；release.yml 增加三平台内核二进制产物 | Release 含 openzcode-{macos,linux,windows} 二进制 |
+| 0.4 | TUI 中文换肤 | A | 历史 Rust TUI banner/提示中文化（仅文案表/常量，不动逻辑） | TUI 启动横幅为中文 OpenZCode |
+| 0.5 | cargo CI + Release | B | 历史 Rust CI job：cargo build+clippy+test（ubuntu 门禁）；release.yml 增加三平台内核二进制产物 | Release 含 openzcode-{macos,linux,windows} 二进制 |
 | 0.6 | 本地全链路验收 | A | 终端 `openzcode "用 bash 创建 oz-check.txt 内容 OZ M0 OK 并读回"` | 磁盘文件内容正确 + TUI 全程中文 |
 
-## M0 验收记录
-- 2026-09-07: 0.1-0.6 全部完成。证据: kernel/ (codex-rs 快照), bin/openzcode*, kernel/REBASE.md,
-  kernel/config.examples/glm.toml, kernel/branding.patch(中文化), .github/workflows 更新,
-  官方 Release openzcode-v0.5.1-bundle.zip 含 kernel 二进制; 真实 GLM 端点任务通过(见 test:e2e:kernel)。
+## M0 验收记录（历史）
+- 2026-09-07: 0.1-0.6 全部完成。证据（均已在 Direction A 清理中移除）: 历史 Rust 内核快照, 旧版 `bin/openzcode*`, REBASE.md,
+  `glm.toml`, `branding.patch`, 历史 workflow 更新,
+  官方 Release openzcode-v0.5.1-bundle.zip 曾含历史内核二进制。
 
 # PLAN-M1 · 双形态对齐「Electron App 驱动 Rust app-server」✅状态见文末
 

@@ -12,6 +12,8 @@ English | [简体中文](README.md)
 > ① App↔CLI decoupling via stdio JSON-RPC (GUI and engine are independently usable);
 > ② session-continuity double-write (structured SQLite + raw rollout JSONL, replayable and auditable);
 > ③ dual-track permissions (engine-side permission management + approval events surfaced to the App).
+>
+> **Direction A (2026-12-22)**: retired the vendored Rust kernel and sidecar glue in favor of a **unified TS/Node single kernel with three-layer isolation** (`packages/shared` → `packages/cli` → `packages/host` → `packages/app` / future `packages/server` + `packages/ui`). See [docs/architecture.md](docs/architecture.md).
 
 ## Quick Start
 
@@ -123,8 +125,10 @@ npm run package          # build the release zip
 - `test:e2e` and `test:artifact` need a real model service: set `OPENZCODE_TEST_API_KEY` (optionally `OPENZCODE_TEST_BASE_URL`, `OPENZCODE_TEST_MODEL`), or configure a default provider in `~/.openzcode/config.json`. Keys never enter the repository.
 - `test:artifact` is the final acceptance gate: it drives the agent with the **built artifact** (`OPENZCODE_BUNDLE` may point at the openzcode.cjs extracted from a release zip) using **this repository** as the workspace — the model must read real source files (`packages/cli/src/version.js`, `README.md`, `packages/app/package.json`) and write extracted facts into `.oz-itest/` (gitignored); assertions compare the bytes on disk against ground truth parsed from the repo itself.
 
+- [Architecture · Direction A unified TS/Node single kernel & three-layer isolation](docs/architecture.md)
 - [Roadmap · Gap analysis vs ZCode and the roadmap](ROADMAP.md)
-- [Roadmap V2 · Rebuild on the Codex CLI kernel with a ZCode experience (current direction)](ROADMAP-V2.md)
+- [Roadmap V2 · Direction A unified TS/Node single-kernel evolution](ROADMAP-V2.md)
+- [PLAN-M0M1M2 · Archived (superseded by Direction A)](PLAN-M0M1M2.md)
 
 ## Computer Use & Browser Control
 
@@ -184,7 +188,7 @@ event notification `session/event` (`turn_started` / `text_delta` / `message` / 
 ## CI / Release
 
 - **CI** (`.github/workflows/ci.yml`): push/PR → install (skips the Electron binary) → build bundle → LLM-free smoke test → (optional, when the `OPENZCODE_TEST_API_KEY` secret is configured) real-LLM E2E → upload artifact.
-- **Release** (`.github/workflows/release.yml`): pushing a `v*` tag → build + smoke → package `openzcode-v*-bundle.zip` → automatically create a GitHub Release with the artifact.
+- **Release** (`.github/workflows/release.yml`): pushing a `v*` tag → install (skips the Electron binary) → build Node single-kernel bundle → LLM-free smoke test → package `openzcode-v*-bundle.zip` and marketplace plugin zips → automatically create a GitHub Release with the artifacts (no Rust kernel build or staging).
 
 ## Gap vs. full ZCode (intentional cuts)
 

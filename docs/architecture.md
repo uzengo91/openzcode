@@ -1,0 +1,106 @@
+# OpenZCode 架构设计（Direction A · 统一 TS/Node 单内核）
+
+> 生效日期：2026-12-22
+> 决策：放弃 vendored Rust 内核快照与 Node sidecar 胶水，统一收敛为 **TS/Node 单内核 + 三层隔离架构**。
+> 历史计划见 [PLAN-M0M1M2.md](../PLAN-M0M1M2.md)（已归档），路线图见 [ROADMAP-V2.md](../ROADMAP-V2.md)。
+
+## 1. 目标分层
+
+整个系统按**契约层 → 单内核运行时层 → 宿主服务层 → 薄表现层**单向依赖，避免多套状态机与跨语言胶水：
+
+| 层级 | 包路径 | 核心职责 | 关键限制 |
+|---|---|---|---|
+| **契约与投影层** | `packages/shared` (`@openzcode/shared`) | 统一协议版本 `2.0`、`workspaceKey` 归一化、严格 LF NDJSON framing、`CommandEnvelope` / `Ack` / `SnapshotFrame` / `DeltaFrame`、纯函数投影 reducer（`createEmptySnapshot` / `applyDeltaOps` / `applyProjectionFrame`）、`IPlatformService` RPC 契约（`PLATFORM_METHODS`） | 零外部依赖；CommonJS + 完整 `.d.ts`；不碰 IO 与进程 |
+| **单内核层** | `packages/cli` | 统一运行时内核（`openzcode.cjs`）：`CommandInbox` 受理与幂等排队、`ProductProjection` 产出权威快照与增量帧、Agent 循环、OpenAI/Anthropic 双协议流式请求、内置工具、权限与阻塞交互、MCP、Skills/Plugins/Commands/Hooks、Memory、Automations、Computer/Browser、双写存储（SQLite WAL + `rollout/*.jsonl`） | 唯一写入权威会话状态的进程；兼容 TUI、`-p` 单发与 `app-server --stdio` |
+| **宿主层** | `packages/host`（由 `packages/app/host/agent-process-manager.js` 演进） | 多工作区进程池（按 `workspaceKey` 托管/复用/回收单内核子进程）、崩溃退避重启、订阅帧转发与 `need_resync` 自动快照重同步、本地平台服务 `IPlatformService`（`fs/list`, `fs/read`, `git/status`, `git/diff`, `terminal/*` 预留, `workspace/pick`, `app/state`） | 不复制 Agent 业务状态机；只做路由、生命周期与平台能力代理 |
+| **表现层** | `packages/app`（以及后续 `packages/server`、`packages/ui`） | `packages/app` 为薄 Electron 壳（窗口、IPC 转发、渲染）；后续 `packages/server` 提供远端/Web 网关（`web-remote-replayable` 订阅档），`packages/ui` 提供可复用 ADE 工作台 | 仅消费投影快照/增量帧并发送命令，不直接修改持久化存储 |
+
+### 启动与分发形态
+
+仓库布局与 release bundle 布局均通过统一启动器 [`bin/openzcode`](../bin/openzcode) / [`bin/openzcode.cmd`](../bin/openzcode.cmd) 驱动同一份 `openzcode.cjs`：
+
+1. 优先定位仓库产物 `packages/cli/dist/openzcode.cjs`，其次定位 release bundle 根目录 `openzcode.cjs`。
+2. 优先使用 `node` 执行；仅在缺少 `node` 时回退到 `ELECTRON_RUN_AS_NODE=1 electron`。
+3. 桌面 App 主进程同样以 `ELECTRON_RUN_AS_NODE=1` 拉起 `openzcode.cjs app-server --stdio`。
+
+## 2. 数据流图
+
+```mermaid
+flowchart LR
+    UI["packages/app (Electron 薄壳) / 后续 packages/ui"]
+    SRV["后续 packages/server (Web/远端网关)"]
+    HOST["packages/host (多工作区进程池 + IPlatformService)"]
+    CLI["packages/cli 单内核 (CommandInbox + ProductProjection)"]
+    STORE["~/.openzcode (config.json + db.sqlite + rollout/*.jsonl)"]
+    LLM["模型端点 (OpenAI / Anthropic 兼容 SSE)"]
+    MCP["MCP Servers (stdio / Streamable HTTP)"]
+    SHARED["packages/shared (@openzcode/shared 协议 2.0 & 纯函数 reducer)"]
+
+    UI -->|"CommandEnvelope (IPC)"| HOST
+    SRV -->|"CommandEnvelope (web-remote-replayable)"| HOST
+    HOST -->|"LF NDJSON over stdio"| CLI
+    CLI -->|"Ack / SnapshotFrame / DeltaFrame"| HOST
+    HOST -->|"投影帧转发 (need_resync -> 重新订阅)"| UI
+    HOST -->|"投影帧转发"| SRV
+    HOST -.->|"fs/*, git/*, workspace/pick, app/state"| UI
+    CLI <-->|"读写双写"| STORE
+    CLI <-->|"HTTPS SSE"| LLM
+    CLI <-->|"JSON-RPC"| MCP
+    SHARED -.->|"契约与纯函数 reducer"| CLI
+    SHARED -.->|"framing 与路由键"| HOST
+    SHARED -.->|"类型与投影归并"| UI
+```
+
+核心协议约束（协议版本 `2.0`）：
+
+- **命令上行**：所有写操作封装为 `CommandEnvelope`，经 `CommandInbox` 校验并返回 `Ack`（`accepted | rejected | stale | duplicate | noop | failed`）。
+- **状态订阅**：支持 `desktop-continuous`（默认，桌面低延迟连续流）与 `web-remote-replayable`（远端可重放）两种订阅档位；topic 分为 `conversationTopic(sessionId)`、`sessionsIndexTopic(wsKey)`、`workspaceConfigTopic(wsKey)`。
+- **单向投影与重同步**：消费端调用纯函数 `applyProjectionFrame(currentSnapshot, frame)`：遇到 `logEpoch` 不匹配或 `fromSeq !== currentSnapshot.seq` 时返回 `need_resync`，由 Host/UI 重新拉取最新 `SnapshotFrame`。
+- **模式与推理档位**：统一模式枚举为 `plan | ask | auto | full`（向后兼容旧值 `yolo` → `full`）；推理档位为 `low | medium | high`。
+
+## 3. 状态所有权表
+
+| 状态域 | 唯一权威所有者 | 持久化 / 传输载体 | 消费端规则 |
+|---|---|---|---|
+| 会话历史、消息、工具记录、token 用量 | `packages/cli` 单内核 | `db.sqlite`（WAL，回退 `db.json`）+ `rollout/<sessId>.jsonl` | 只读投影，禁止直接改库 |
+| 当前运行态（`phase`、`liveText`、`revision`、`logEpoch`、`seq`） | `packages/cli`（`ProductProjection`） | `SnapshotFrame` / `DeltaFrame`（LF NDJSON） | 经 `applyProjectionFrame` 归并 |
+| 运行中排队队列（`queue`、`autoDrain`） | `packages/cli`（`CommandInbox`） | 投影帧同步；变更经 `sendQueuedNow` / `editQueueItem` / `reorderQueueItem` / `deleteQueueItem` / `setAutoDrain` | UI 仅展示并提交命令 |
+| 阻塞交互（权限审批 / 提问 / Plan） | `packages/cli` 单一交互状态机 | `pendingInteractions` 投影字段 | 统一通过 `resolveInteraction` 消解 |
+| 模型配置、默认 Provider、模式、Effort | `~/.openzcode/config.json`（内核加载与校验） | 权限 `0600` 落盘；密钥脱敏回显 | 经 `switchModelConfig` / `switchMode` / `setEffort` 修改 |
+| 自动化任务、记忆、MCP、Skills、插件、命令、Hooks | `packages/cli` 内置子系统 | SQLite / `~/.openzcode/` / 工作区作用域目录 | 无独立 sidecar 进程 |
+| 工作区标识（`workspaceScope` / `workspaceKey`） | `packages/shared` 规范定义 | 内存与 RPC 参数（`workspaceIdentity` 优先，其次规范化路径） | Host 进程池与 Topic 路由统一使用 |
+| 子进程生命周期与本地平台服务 | `packages/host` | 内存进程表 + `IPlatformService` RPC | UI 通过 Host 查询文件/Git/工作区状态 |
+| 纯界面视图态（滚动位置、面板折叠、输入草稿） | `packages/app` / 后续 `packages/ui` | 渲染层内存 / 本地 UI 偏好 | 不进入内核投影与命令流 |
+
+## 4. git worktree 协作流程
+
+多角色并行开发时使用独立 worktree 隔离工作目录，避免互相污染主工作区：
+
+1. **创建独立 worktree**：按职责创建分支与目录（例如 `/home/antigravity/openzcode-wt/<role>`），不得在主仓库工作区直接并行修改文件。
+2. **文件边界严格互斥**：
+   - 契约变更仅由 `packages/shared` 负责人修改；
+   - 内核运行时仅由 `packages/cli` 负责人修改；
+   - 宿主与薄外壳仅由对应负责人修改；
+   - 清理与文档变更不越界修改代码包或锁定文件。
+3. **契约先行**：涉及协议、枚举、投影 op 或 `PLATFORM_METHODS` 的变更，先在 `packages/shared` 冻结接口并补齐单元测试，再由上下游引用。
+4. **验证与合入**：
+   - 各分支本地运行对应校验（单测 / 语法检查 / 引用检查 / 冒烟测试）并单独 commit；
+   - 禁止未授权强推或直接切主工作区分支；
+   - 由只读 verifier 核验后，按依赖顺序合入主分支：`packages/shared` → 清理/文档 → `packages/cli` → `packages/host` → `packages/app`（及后续 `packages/server` / `packages/ui`）。
+
+## 5. 安全红线
+
+### 纯本地零泄露
+
+- **凭证隔离**：模型 API Key 与敏感头信息仅写入用户目录 `~/.openzcode/config.json`，文件权限固定为 `0600`；严禁提交到 git 仓库、写入示例配置或硬编码到源码中。
+- **最小回显与脱敏**：RPC 响应、UI 设置面板、终端日志与诊断报错中的密钥一律脱敏处理，禁止打印完整 token。
+- **零未授权外传**：不默认启用遥测或隐式云端同步；除用户显式配置的模型端点、Streamable HTTP MCP 服务器与插件市场源外，不向第三方发送工作区代码或会话记录。
+- **审计双写边界**：`rollout/*.jsonl` 仅存储于本机 `~/.openzcode/rollout/`，用于本地排障与回放，不得自动上传。
+
+### 权限默认收紧与 OS 沙箱路线
+
+- **默认安全档位**：默认不放行高危工具调用（`bash`、文件写/改、标记 `danger: true` 的 MCP 工具、电脑/浏览器敏感操作）。在非交互运行且未显式开启 `full`（兼容 `yolo`）时一律拒绝危险操作；阻塞交互必须通过 `resolveInteraction` 显式授权。
+- **渐进式 OS 沙箱路线**：
+  1. **Phase 1（当前基线）**：单内核进程级 cwd 约束、Hooks 策略拦截（支持 `deny`）、权限双轨审批与命令超时/输出裁剪。
+  2. **Phase 2（跨平台原生沙箱）**：按操作系统在工具子进程边界下沉强制隔离——Linux 采用 Landlock/seccomp 或 bubblewrap，macOS 采用 Seatbelt（`sandbox-exec` 策略档案），Windows 采用受限令牌 / AppContainer / ACL——并将策略档位直接映射到 `plan`（只读）、`ask`（受控审批）、`auto`（工作区可写 + 危险审批）、`full`（显式全放行）。
+  3. **Phase 3（强审计与可回滚）**：配合文件快照/回退（`applyFileRewind` 预留命令）与严格网络出站白名单，确保自动化无人值守任务在受限边界内运行。

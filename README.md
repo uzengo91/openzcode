@@ -12,6 +12,8 @@
 > ① App↔CLI 用 stdio JSON-RPC 解耦（GUI 与引擎各自可独立使用）；
 > ② 会话连续性双写（SQLite 结构化 + rollout jsonl 原始报文，可重放可审计）；
 > ③ 权限双轨（引擎权限管理 + App 审批事件上行）。
+>
+> **Direction A（2026-12-22）**：已放弃 vendored Rust 内核与 sidecar 胶水，统一收敛为 **TS/Node 单内核 + 三层隔离架构**（`packages/shared` → `packages/cli` → `packages/host` → `packages/app` / 后续 `packages/server` + `packages/ui`）。详见 [docs/architecture.md](docs/architecture.md)。
 
 ## 快速开始
 
@@ -124,8 +126,10 @@ npm run package          # 打 release zip
 - `test:artifact` 是最终验收门：用**构建产物**（`OPENZCODE_BUNDLE` 可指向 release 解压出的 openzcode.cjs）驱动 agent，把**本仓库**作为工作区 —— 模型要读取真实源码并写入 `.oz-itest/`（gitignored），断言逐字节与仓库真值一致；同时验证 **MCP 工具调用**（引擎加载配置的 MCP server，LLM 决策调用 `mcp__calc__add` 并核验结果）。
 - `test:ci` 覆盖 MCP 双 transport（stdio + Streamable HTTP 的握手/tools list/tools call）、技能发现与 frontmatter、命令展开（$ARGUMENTS/$1）、插件安装/移除/启停 —— 全程无 LLM、无外网。
 
+- [架构设计 · Direction A 统一 TS/Node 单内核与三层隔离](docs/architecture.md)
 - [Roadmap · 对标 ZCode 的差距分析与路线图](ROADMAP.md)
-- [Roadmap V2 · 基于 Codex CLI 内核 × ZCode 体验的改造方案（当前方向）](ROADMAP-V2.md)
+- [Roadmap V2 · Direction A 统一 TS/Node 单内核演进路线](ROADMAP-V2.md)
+- [PLAN-M0M1M2 · 历史归档（已由 Direction A 取代）](PLAN-M0M1M2.md)
 
 ## 电脑操作 与 浏览器控制
 
@@ -185,7 +189,7 @@ openzcode marketplace add my-src /path/to/dir   # 或 https URL
 ## CI / Release
 
 - **CI**（`.github/workflows/ci.yml`）：push/PR → 安装（跳过 Electron 二进制）→ 构建 bundle → 无 LLM 冒烟测试 →（可选，配置了 `OPENZCODE_TEST_API_KEY` secret 时）真实 LLM E2E → 上传产物。
-- **Release**（`.github/workflows/release.yml`）：推送 `v*` tag → 构建 + 冒烟 → 打包 `openzcode-v*-bundle.zip` → 自动创建 GitHub Release 并附产物。
+- **Release**（`.github/workflows/release.yml`）：推送 `v*` tag → 安装（跳过 Electron 二进制）→ 构建 Node 单内核 bundle → 无 LLM 冒烟测试 → 打包 `openzcode-v*-bundle.zip` 与插件市场 zip → 自动创建 GitHub Release 并附产物（不再构建或打包 Rust 内核）。
 
 ## 与完整版 ZCode 的差距（有意裁剪）
 

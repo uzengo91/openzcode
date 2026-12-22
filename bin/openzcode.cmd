@@ -1,12 +1,34 @@
 @echo off
-rem OpenZCode launcher (Windows)
+rem OpenZCode CLI launcher (Windows) - unified TS/Node single kernel
 setlocal
-set DIR=%~dp0..
-if exist "%DIR%\kernel\codex-rs\target\release\codex-tui.exe" (
-  "%DIR%\kernel\codex-rs\target\release\codex-tui.exe" %*
-  goto :eof
+set "DIR=%~dp0.."
+set "BUNDLE="
+
+if exist "%DIR%\packages\cli\dist\openzcode.cjs" (
+  set "BUNDLE=%DIR%\packages\cli\dist\openzcode.cjs"
+) else if exist "%DIR%\openzcode.cjs" (
+  set "BUNDLE=%DIR%\openzcode.cjs"
 )
-where openzcode >nul 2>nul && (openzcode %* & goto :eof)
-where codex >nul 2>nul && (codex %* & goto :eof)
-echo OpenZCode: kernel binary not found. Build: cd kernel\codex-rs ^&^& cargo build --release -p codex-tui
+
+if not defined BUNDLE goto missing
+
+where node >nul 2>nul
+if not errorlevel 1 (
+  node "%BUNDLE%" %*
+  exit /b
+)
+
+where electron >nul 2>nul
+if not errorlevel 1 (
+  set "ELECTRON_RUN_AS_NODE=1"
+  electron "%BUNDLE%" %*
+  exit /b
+)
+
+echo OpenZCode: neither node nor electron runtime found in PATH. 1>&2
+exit /b 1
+
+:missing
+echo OpenZCode: CLI bundle (openzcode.cjs) not found. 1>&2
+echo Build first: npm run build:cli 1>&2
 exit /b 1

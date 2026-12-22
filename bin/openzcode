@@ -1,20 +1,38 @@
 #!/usr/bin/env bash
-# OpenZCode launcher — 转发到 vendored Codex 内核构建产物(codex-tui)。
-# 优先级: 仓库内 release 构建 > PATH 中的 openzcode/codex。
+# OpenZCode CLI launcher — 统一 TS/Node 单内核入口。
+# 布局优先级：仓库构建产物 (packages/cli/dist/openzcode.cjs) > release bundle (openzcode.cjs)。
+# 运行时优先级：node > electron (ELECTRON_RUN_AS_NODE=1)。
 set -euo pipefail
 dir="$(cd "$(dirname "$0")/.." && pwd)"
 
+bundle=""
 for candidate in \
-  "$dir/kernel/codex-rs/target/release/codex-tui" \
-  "$dir/kernel/codex-rs/target/debug/codex-tui" \
-  "$(command -v openzcode || true)" \
-  "$(command -v codex || true)"; do
-  if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-    exec "$candidate" "$@"
+  "$dir/packages/cli/dist/openzcode.cjs" \
+  "$dir/openzcode.cjs"; do
+  if [ -f "$candidate" ]; then
+    bundle="$candidate"
+    break
   fi
 done
 
-echo "OpenZCode: 未找到内核二进制。" >&2
-echo "先构建: cd kernel/codex-rs && cargo build --release -p codex-tui" >&2
-echo "GLM 配置: cp kernel/config.examples/glm.toml ~/.codex/config.toml (按需修改)" >&2
+if [ -n "$bundle" ]; then
+  if command -v node >/dev/null 2>&1; then
+    exec node "$bundle" "$@"
+  fi
+  if command -v electron >/dev/null 2>&1; then
+    ELECTRON_RUN_AS_NODE=1 exec electron "$bundle" "$@"
+  fi
+  echo "OpenZCode: 未找到可用的 Node/Electron 运行时。" >&2
+  exit 1
+fi
+
+if command -v openzcode >/dev/null 2>&1; then
+  resolved="$(command -v openzcode)"
+  if [ ! "$resolved" -ef "$0" ]; then
+    exec "$resolved" "$@"
+  fi
+fi
+
+echo "OpenZCode: 未找到单内核 CLI bundle (openzcode.cjs)。" >&2
+echo "先构建: npm run build:cli" >&2
 exit 1
