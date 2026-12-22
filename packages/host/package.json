@@ -1,0 +1,12 @@
+{
+  "name": "@openzcode/host",
+  "version": "0.6.0",
+  "private": true,
+  "description": "OpenZCode host layer: NDJSON JSON-RPC client, workspace CLI process pool, session projection consumer layer, and local ADE platform service",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "node --test test/host.test.mjs"
+  }
+}
