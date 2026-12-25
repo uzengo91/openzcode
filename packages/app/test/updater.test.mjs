@@ -202,6 +202,21 @@ describe("packages/app updater & desktop packaging", () => {
     assert.equal(badAsset.updateAvailable, false);
     assert.match(badAsset.error, /not an allowed GitHub domain/i);
 
+    // Off-domain HTTP redirect target rejected.
+    const badRedirect = await checkForUpdates({
+      currentVersion: "0.5.0",
+      fetchImpl: async () => ({
+        ...makeJsonResponse({
+          tag_name: "v0.6.0",
+          html_url: "https://github.com/uzengo91/openzcode/releases/tag/v0.6.0",
+          assets: [],
+        }),
+        url: "https://evil.example/api/releases/latest",
+      }),
+    });
+    assert.equal(badRedirect.updateAvailable, false);
+    assert.match(badRedirect.error, /redirected GitHub API URL.*not an allowed GitHub domain/i);
+
     // Path traversal in repo slug rejected without calling fetch.
     let called = false;
     const badRepo = await checkForUpdates({

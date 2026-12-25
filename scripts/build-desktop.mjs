@@ -188,17 +188,38 @@ function detectSigningConfig(env = process.env) {
   };
 }
 
-function findElectronBuilderBinary() {
+function findElectronBuilderRunner() {
+  // Prefer executing electron-builder's JS entry directly via Node (shell-free on all platforms,
+  // avoiding Windows Node 22 CVE-2024-27980 EINVAL on spawning .cmd without shell).
+  const cliJsCandidates = [
+    path.join(APP_DIR, "node_modules", "electron-builder", "cli.js"),
+    path.join(ROOT, "node_modules", "electron-builder", "cli.js"),
+  ];
+  for (const cliJs of cliJsCandidates) {
+    if (fs.existsSync(cliJs)) {
+      return { command: process.execPath, prefixArgs: [cliJs], shell: false };
+    }
+  }
+
   const exe = process.platform === "win32" ? "electron-builder.cmd" : "electron-builder";
-  const candidates = [
+  const binCandidates = [
     path.join(APP_DIR, "node_modules", ".bin", exe),
     path.join(ROOT, "node_modules", ".bin", exe),
   ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
+  const useShell = process.platform === "win32";
+  for (const candidate of binCandidates) {
+    if (fs.existsSync(candidate)) {
+      return { command: candidate, prefixArgs: [], shell: useShell };
+    }
   }
-  const probe = spawnSync(exe, ["--version"], { stdio: "ignore", windowsHide: true });
-  if (probe.status === 0) return exe;
+  const probe = spawnSync(exe, ["--version"], {
+    stdio: "ignore",
+    shell: useShell,
+    windowsHide: true,
+  });
+  if (!probe.error && probe.status === 0) {
+    return { command: exe, prefixArgs: [], shell: useShell };
+  }
   return null;
 }
 
@@ -318,8 +339,8 @@ function main() {
       return;
     }
 
-    const builderBin = findElectronBuilderBinary();
-    if (!builderBin) {
+    const runner = findElectronBuilderRunner();
+    if (!runner) {
       console.error(
         [
           "[build-desktop] error: electron-builder is not installed.",
@@ -333,7 +354,7 @@ function main() {
       return;
     }
 
-    const builderArgs = ["--config", "electron-builder.yml"];
+    const builderArgs = [...runner.prefixArgs, "--config", "electron-builder.yml"];
     if (opts.platform === "mac") builderArgs.push("--mac");
     else if (opts.platform === "win") builderArgs.push("--win");
     else if (opts.platform === "linux") builderArgs.push("--linux");
@@ -342,12 +363,16 @@ function main() {
       builderArgs.push("-c.mac.notarize=true");
     }
 
-    const result = spawnSync(builderBin, builderArgs, {
+    const result = spawnSync(runner.command, builderArgs, {
       cwd: APP_DIR,
       stdio: "inherit",
       env: process.env,
+      shell: runner.shell,
       windowsHide: true,
     });
+    if (result.error) {
+      throw result.error;
+    }
     if (result.status !== 0) {
       process.exitCode = result.status || 1;
     }

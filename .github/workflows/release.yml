@@ -4,10 +4,6 @@ on:
   push:
     tags: ["v*"]
 
-env:
-  # Set to "true" only when platform code-signing secrets (CSC_LINK / APPLE_* / WIN_CSC_LINK) are configured.
-  ENABLE_DESKTOP_SIGNING: "false"
-
 permissions:
   contents: write
 
@@ -74,10 +70,13 @@ jobs:
             release/SHA256SUMS.txt
           generate_release_notes: true
 
+  # Optional signed desktop installer build.
+  # Enable by setting Repository Variable ENABLE_DESKTOP_SIGNING=true once signing secrets
+  # (CSC_LINK / CSC_KEY_PASSWORD / WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD / APPLE_*) are configured.
   desktop-installers:
     name: Build signed desktop installers (${{ matrix.platform }})
     needs: release
-    if: env.ENABLE_DESKTOP_SIGNING == 'true'
+    if: vars.ENABLE_DESKTOP_SIGNING == 'true'
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -124,13 +123,34 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
 
-      - name: Upload desktop installers to Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: desktop-installer-${{ matrix.platform }}
+          if-no-files-found: warn
+          path: |
             packages/app/dist/*.dmg
             packages/app/dist/*.zip
             packages/app/dist/*.exe
             packages/app/dist/*.AppImage
             packages/app/dist/*.deb
             packages/app/dist/latest*.yml
+
+  publish-desktop-installers:
+    name: Publish signed desktop installers
+    needs: desktop-installers
+    if: vars.ENABLE_DESKTOP_SIGNING == 'true'
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-installer-*
+          path: desktop-dist
+          merge-multiple: true
+
+      - name: Upload desktop installers to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: desktop-dist/*

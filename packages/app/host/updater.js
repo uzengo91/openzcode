@@ -299,6 +299,9 @@ async function checkForUpdates({
         error: formatHttpError(response),
       };
     }
+    if (typeof response.url === "string" && response.url.trim()) {
+      validateGitHubUrl(response.url, "redirected GitHub API URL");
+    }
     payload = await response.json();
   } catch (err) {
     return {
