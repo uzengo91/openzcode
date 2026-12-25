@@ -89,7 +89,25 @@ function extractToken(req, parsedUrl) {
   return null;
 }
 
-function isOriginAllowed(req, { authRequired = false } = {}) {
+function extractHostOnly(hostHeader) {
+  const h = String(hostHeader || "").trim().toLowerCase();
+  if (!h) return "";
+  if (h.startsWith("[")) {
+    const closeIdx = h.indexOf("]");
+    return closeIdx >= 0 ? h.slice(0, closeIdx + 1) : h;
+  }
+  return h.split(":")[0];
+}
+
+function isOriginAllowed(req, { authRequired = false, serverHost } = {}) {
+  const hostHeader = String((req && req.headers && req.headers.host) || "").trim().toLowerCase();
+  const hostOnly = extractHostOnly(hostHeader);
+
+  // Defense against DNS rebinding on unauthenticated loopback servers.
+  if (!authRequired && serverHost && isLoopbackHost(serverHost) && hostOnly && !isLoopbackHost(hostOnly)) {
+    return false;
+  }
+
   const origin = req && req.headers ? req.headers.origin : undefined;
   if (origin === undefined || origin === null || origin === "") {
     return true;
@@ -104,7 +122,6 @@ function isOriginAllowed(req, { authRequired = false } = {}) {
     return false;
   }
 
-  const hostHeader = String((req.headers && req.headers.host) || "").trim().toLowerCase();
   if (hostHeader && originUrl.host.toLowerCase() === hostHeader) {
     return true;
   }
@@ -112,9 +129,6 @@ function isOriginAllowed(req, { authRequired = false } = {}) {
   // On loopback without a token, allow other loopback origins only when host itself is loopback
   // to block cross-site browser CSRF/CSWSH from remote web pages.
   if (!authRequired) {
-    const hostOnly = hostHeader.startsWith("[")
-      ? hostHeader.slice(0, hostHeader.indexOf("]") + 1)
-      : hostHeader.split(":")[0];
     if (isLoopbackHost(originUrl.hostname) && isLoopbackHost(hostOnly)) {
       return true;
     }
@@ -125,9 +139,9 @@ function isOriginAllowed(req, { authRequired = false } = {}) {
   return true;
 }
 
-function authorizeRequest(req, parsedUrl, authConfig) {
+function authorizeRequest(req, parsedUrl, authConfig, options = {}) {
   const authRequired = Boolean(authConfig && authConfig.authRequired);
-  if (!isOriginAllowed(req, { authRequired })) {
+  if (!isOriginAllowed(req, { authRequired, serverHost: options.serverHost })) {
     return {
       ok: false,
       status: 403,

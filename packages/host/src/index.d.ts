@@ -53,6 +53,7 @@ export const DEFAULT_FORWARDED_NOTIFICATIONS: readonly [
   "session/event",
   "mcp/status",
   "automation/status",
+  "checkpoint/rewound",
   "engine/log",
 ];
 export const DEFAULT_INIT_TIMEOUT_MS: number;

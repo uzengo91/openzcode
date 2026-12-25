@@ -29,8 +29,16 @@ export function resolveAuthConfig(options?: {
 }): AuthConfig;
 export function safeTokenEqual(provided: string, expected: string): boolean;
 export function extractToken(req: IncomingMessage, parsedUrl?: URL): string | null;
-export function isOriginAllowed(req: IncomingMessage, options?: { authRequired?: boolean }): boolean;
-export function authorizeRequest(req: IncomingMessage, parsedUrl: URL | undefined, authConfig: AuthConfig): AuthResult;
+export function isOriginAllowed(
+  req: IncomingMessage,
+  options?: { authRequired?: boolean; serverHost?: string }
+): boolean;
+export function authorizeRequest(
+  req: IncomingMessage,
+  parsedUrl: URL | undefined,
+  authConfig: AuthConfig,
+  options?: { serverHost?: string }
+): AuthResult;
 
 export class WebSocketConnection {
   readonly maxPayloadBytes: number;

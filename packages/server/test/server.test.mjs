@@ -875,3 +875,170 @@ test("cli: parseArgs and startServerFromArgs help/start/stop", async () => {
     cleanupDir(root);
   }
 });
+
+// ---------------------------------------------------------------------------
+// 6. Cross-workspace WS routing, disconnect subscription cleanup, checkpoint/rewound & DNS rebinding
+// ---------------------------------------------------------------------------
+
+test("ws multi-workspace: pushes delivered across workspaces, disconnect unsubscribes all workspaces, checkpoint/rewound forwarded", async () => {
+  const root = makeTempDir();
+  const ws1 = path.join(root, "ws1");
+  const ws2 = path.join(root, "ws2");
+  const configDir = path.join(root, "config");
+  fs.mkdirSync(ws1, { recursive: true });
+  fs.mkdirSync(ws2, { recursive: true });
+  fs.mkdirSync(configDir, { recursive: true });
+
+  const server = createOpenZCodeServer({
+    host: "127.0.0.1",
+    port: 0,
+    workspace: ws1,
+    cliPath: REPO_CLI_ENTRY,
+    execPath: process.execPath,
+    useElectronAsNode: false,
+    keepWarmMs: 500,
+    ptyModule: null,
+    env: {
+      OPENZCODE_CONFIG_DIR: configDir,
+      OPENZCODE_AUTOMATION_TICK_MS: "600000",
+    },
+  });
+
+  let client = null;
+  try {
+    const info = await server.start();
+
+    // Unauthenticated loopback blocks DNS rebinding Host header (even with matching Origin or no Origin).
+    const rebindRes = await rawHttpGet(`${info.url}/api/info`, { Host: "evil.example:1234" });
+    assert.equal(rebindRes.status, 403);
+    const rebindOriginRes = await rawHttpGet(`${info.url}/api/info`, {
+      Host: "evil.example:1234",
+      Origin: "http://evil.example:1234",
+    });
+    assert.equal(rebindOriginRes.status, 403);
+
+    client = await connectRawWs(info.wsUrl);
+    assert.equal(client.upgraded, true);
+
+    // Create a session and subscribe on ws2 while connected to default ws1.
+    const createAck = await client.rpc(
+      "v2/command",
+      {
+        protocolVersion: "2.0",
+        commandId: "cmd_ws2_create_1",
+        clientId: "ws-multi-client",
+        sessionId: "",
+        type: "createSession",
+        payload: { title: "WS2 Session", mode: "ask", effort: "medium" },
+      },
+      { workspace: ws2 }
+    );
+    assert.equal(createAck.status, "accepted");
+    const sessionId = createAck.sessionId;
+    const topic = TOPICS.conversationTopic(sessionId);
+
+    const entryW2 = server.pool.get(ws2);
+    assert.ok(entryW2 && entryW2.handle);
+    const unsubCalls = [];
+    const origUnsub = entryW2.handle.unsubscribe.bind(entryW2.handle);
+    entryW2.handle.unsubscribe = async (params) => {
+      unsubCalls.push(params);
+      return origUnsub(params);
+    };
+
+    const sub = await client.rpc(
+      "v2/subscribe",
+      { topic, profile: "web-remote-replayable" },
+      { workspace: ws2 }
+    );
+    assert.equal(sub.ok, true);
+    assert.ok(sub.subscriptionId);
+
+    await waitFor(
+      () => client.notifications.some((n) => n.method === "v2/projection" && n.params.topic === topic && n.params.type === "snapshot"),
+      { timeoutMs: 4000, message: "Expected ws2 snapshot notification on ws1-default client" }
+    );
+
+    const modeAck = await client.rpc(
+      "v2/command",
+      {
+        protocolVersion: "2.0",
+        commandId: "cmd_ws2_mode_1",
+        clientId: "ws-multi-client",
+        sessionId,
+        type: "switchMode",
+        payload: { mode: "plan" },
+      },
+      { workspace: ws2 }
+    );
+    assert.equal(modeAck.status, "accepted");
+
+    await waitFor(
+      () =>
+        client.notifications.some(
+          (n) =>
+            n.method === "v2/projection" &&
+            n.params.topic === topic &&
+            n.params.type === "delta" &&
+            Array.isArray(n.params.ops) &&
+            n.params.ops.some((op) => op.op === "config_set" && op.mode === "plan")
+        ),
+      { timeoutMs: 4000, message: "Expected ws2 delta notification on ws1-default client" }
+    );
+
+    // Terminal events on ws2 must also reach the client.
+    const term = await client.rpc("terminal/create", { cwd: "." }, { workspace: ws2 });
+    const marker = "WS2_TERM_PUSH_OK";
+    await client.rpc(
+      "terminal/write",
+      {
+        terminalId: term.terminalId,
+        data: process.platform === "win32" ? `echo ${marker}\r\n` : `echo ${marker}\n`,
+      },
+      { workspace: ws2 }
+    );
+    await waitFor(
+      () =>
+        client.notifications
+          .filter((n) => n.method === "terminal/data" && n.params.terminalId === term.terminalId)
+          .map((n) => n.params.data)
+          .join("")
+          .includes(marker),
+      { timeoutMs: 4000, message: "Expected ws2 terminal/data notification" }
+    );
+    await client.rpc("terminal/kill", { terminalId: term.terminalId }, { workspace: ws2 });
+    await waitFor(
+      () => client.notifications.some((n) => n.method === "terminal/exit" && n.params.terminalId === term.terminalId),
+      { timeoutMs: 4000, message: "Expected ws2 terminal/exit notification" }
+    );
+
+    // Verify checkpoint/rewound is forwarded through RuntimeHandle -> server -> WS.
+    entryW2.handle._emitNotification("checkpoint/rewound", {
+      sessionId,
+      checkpointId: "ckpt_test_1",
+      restored: ["a.txt"],
+    });
+    await waitFor(
+      () =>
+        client.notifications.some(
+          (n) => n.method === "checkpoint/rewound" && n.params.checkpointId === "ckpt_test_1"
+        ),
+      { timeoutMs: 2000, message: "Expected checkpoint/rewound notification to be forwarded" }
+    );
+
+    // Disconnecting client must unsubscribe ws2's subscriptionId without killing ws2's engine.
+    await client.close(1000, "disconnect");
+    client.socket.destroy();
+    client = null;
+
+    await waitFor(
+      () => unsubCalls.some((c) => c.topic === topic && c.subscriptionId === sub.subscriptionId),
+      { timeoutMs: 2000, message: "Expected ws2 upstream subscriptionId to be unsubscribed on disconnect" }
+    );
+    assert.equal(entryW2.handle.isReady, true);
+  } finally {
+    if (client) client.socket.destroy();
+    await server.stop();
+    cleanupDir(root);
+  }
+});

@@ -203,6 +203,24 @@ function createOpenZCodeServer(options = {}) {
     return false;
   }
 
+  function getClientTopicMap(client, wsKey, create = false) {
+    let map = client.subscriptionsByWorkspace.get(wsKey);
+    if (!map && create) {
+      map = new Map();
+      client.subscriptionsByWorkspace.set(wsKey, map);
+    }
+    return map;
+  }
+
+  function getClientSubscribingSet(client, wsKey, create = false) {
+    let set = client.subscribingByWorkspace.get(wsKey);
+    if (!set && create) {
+      set = new Set();
+      client.subscribingByWorkspace.set(wsKey, set);
+    }
+    return set;
+  }
+
   function broadcastToWorkspace(wsKey, method, params) {
     const record = workspaces.get(wsKey);
     if (method === "v2/projection") {
@@ -213,7 +231,9 @@ function createOpenZCodeServer(options = {}) {
       if (params.type === "snapshot") {
         const subscribing = [];
         for (const client of wsClients) {
-          if (client.workspaceKey === wsKey && client.conn.isOpen && client.subscribingTopics.has(topic)) {
+          if (!client.conn.isOpen) continue;
+          const subSet = client.subscribingByWorkspace.get(wsKey);
+          if (subSet && subSet.has(topic)) {
             subscribing.push(client);
           }
         }
@@ -232,15 +252,16 @@ function createOpenZCodeServer(options = {}) {
       }
 
       for (const client of wsClients) {
-        if (client.workspaceKey !== wsKey || !client.conn.isOpen) continue;
-        if (!client.subscriptions.has(topic)) continue;
+        if (!client.conn.isOpen) continue;
+        const topicMap = client.subscriptionsByWorkspace.get(wsKey);
+        if (!topicMap || !topicMap.has(topic)) continue;
         client.conn.sendJson({ jsonrpc: "2.0", method, params });
       }
       return;
     }
 
     for (const client of wsClients) {
-      if (client.workspaceKey !== wsKey) continue;
+      if (!client.workspaceKeys.has(wsKey)) continue;
       if (!client.conn.isOpen) continue;
       client.conn.sendJson({ jsonrpc: "2.0", method, params });
     }
@@ -382,14 +403,17 @@ function createOpenZCodeServer(options = {}) {
       }
       const { topic } = validated.value;
       if (client) {
+        client.workspaceKeys.add(record.workspaceKey);
+        const topicMap = getClientTopicMap(client, record.workspaceKey, true);
+        const subscribingSet = getClientSubscribingSet(client, record.workspaceKey, true);
         // Register before calling handle.subscribe so synchronous snapshot pushes are delivered.
-        let subSet = client.subscriptions.get(topic);
+        let subSet = topicMap.get(topic);
         const created = !subSet;
         if (!subSet) {
           subSet = new Set();
-          client.subscriptions.set(topic, subSet);
+          topicMap.set(topic, subSet);
         }
-        client.subscribingTopics.add(topic);
+        subscribingSet.add(topic);
         try {
           const result = await lease.handle.subscribe(validated.value);
           if (result && typeof result.subscriptionId === "string" && result.subscriptionId.trim()) {
@@ -398,11 +422,13 @@ function createOpenZCodeServer(options = {}) {
           return result;
         } catch (err) {
           if (created && subSet.size === 0) {
-            client.subscriptions.delete(topic);
+            topicMap.delete(topic);
+            if (topicMap.size === 0) client.subscriptionsByWorkspace.delete(record.workspaceKey);
           }
           throw err;
         } finally {
-          client.subscribingTopics.delete(topic);
+          subscribingSet.delete(topic);
+          if (subscribingSet.size === 0) client.subscribingByWorkspace.delete(record.workspaceKey);
         }
       }
       return lease.handle.subscribe(validated.value);
@@ -418,22 +444,29 @@ function createOpenZCodeServer(options = {}) {
           typeof safeParams.subscriptionId === "string" && safeParams.subscriptionId.trim()
             ? safeParams.subscriptionId.trim()
             : null;
-        const subSet = client.subscriptions.get(topic);
+        const topicMap = client.subscriptionsByWorkspace.get(record.workspaceKey);
+        const subSet = topicMap ? topicMap.get(topic) : undefined;
         if (!subSet) {
           return { ok: true, removed: 0 };
         }
         if (requestedSubId) {
           subSet.delete(requestedSubId);
-          if (subSet.size === 0) client.subscriptions.delete(topic);
+          if (subSet.size === 0) {
+            topicMap.delete(topic);
+            if (topicMap.size === 0) client.subscriptionsByWorkspace.delete(record.workspaceKey);
+          }
           return lease.handle.unsubscribe({ topic, subscriptionId: requestedSubId });
         }
         // Unsubscribe only this client's subscriptionIds so sibling clients remain subscribed.
         const ids = Array.from(subSet);
-        client.subscriptions.delete(topic);
+        topicMap.delete(topic);
+        if (topicMap.size === 0) client.subscriptionsByWorkspace.delete(record.workspaceKey);
         if (ids.length === 0) {
-          const anyOtherSubscribed = Array.from(wsClients).some(
-            (c) => c !== client && c.workspaceKey === record.workspaceKey && c.subscriptions.has(topic)
-          );
+          const anyOtherSubscribed = Array.from(wsClients).some((c) => {
+            if (c === client) return false;
+            const otherMap = c.subscriptionsByWorkspace.get(record.workspaceKey);
+            return Boolean(otherMap && otherMap.has(topic));
+          });
           if (!anyOtherSubscribed) {
             return lease.handle.unsubscribe({ topic });
           }
@@ -470,17 +503,21 @@ function createOpenZCodeServer(options = {}) {
 
   function cleanupWsClient(client) {
     if (!wsClients.delete(client)) return;
-    const record = workspaces.get(client.workspaceKey);
-    const entries = Array.from(client.subscriptions.entries());
-    client.subscriptions.clear();
-    client.subscribingTopics.clear();
-    if (!record || !record.lease || !record.lease.handle || !record.lease.handle.isReady) {
-      return;
-    }
-    // Only unsubscribe this client's individual subscriptionIds; never shut down the workspace engine.
-    for (const [topic, subIds] of entries) {
-      for (const subId of subIds) {
-        Promise.resolve(record.lease.handle.unsubscribe({ topic, subscriptionId: subId })).catch(() => {});
+    const workspaceBuckets = Array.from(client.subscriptionsByWorkspace.entries());
+    client.subscriptionsByWorkspace.clear();
+    client.subscribingByWorkspace.clear();
+    client.workspaceKeys.clear();
+    // Only unsubscribe this client's individual subscriptionIds across all attached workspaces;
+    // never shut down any workspace engine.
+    for (const [wsKey, topicMap] of workspaceBuckets) {
+      const record = workspaces.get(wsKey);
+      if (!record || !record.lease || !record.lease.handle || !record.lease.handle.isReady) {
+        continue;
+      }
+      for (const [topic, subIds] of topicMap.entries()) {
+        for (const subId of subIds) {
+          Promise.resolve(record.lease.handle.unsubscribe({ topic, subscriptionId: subId })).catch(() => {});
+        }
       }
     }
   }
@@ -507,7 +544,7 @@ function createOpenZCodeServer(options = {}) {
         sendJson(res, 405, { ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use GET" } });
         return;
       }
-      const auth = authorizeRequest(req, parsedUrl, authConfig);
+      const auth = authorizeRequest(req, parsedUrl, authConfig, { serverHost: host });
       if (!auth.ok) {
         sendJson(res, auth.status, { ok: false, error: { code: auth.code, message: auth.message } });
         return;
@@ -528,7 +565,7 @@ function createOpenZCodeServer(options = {}) {
         sendJson(res, 405, { ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use POST" } });
         return;
       }
-      const auth = authorizeRequest(req, parsedUrl, authConfig);
+      const auth = authorizeRequest(req, parsedUrl, authConfig, { serverHost: host });
       if (!auth.ok) {
         sendJson(res, auth.status, { ok: false, error: { code: auth.code, message: auth.message } });
         return;
@@ -609,7 +646,7 @@ function createOpenZCodeServer(options = {}) {
       return;
     }
 
-    const auth = authorizeRequest(req, parsedUrl, authConfig);
+    const auth = authorizeRequest(req, parsedUrl, authConfig, { serverHost: host });
     if (!auth.ok) {
       sendHttpUpgradeError(socket, auth.status, auth.status === 401 ? "Unauthorized" : "Forbidden", {
         ok: false,
@@ -639,8 +676,9 @@ function createOpenZCodeServer(options = {}) {
     const client = {
       conn,
       workspaceKey: initialRecord.workspaceKey,
-      subscriptions: new Map(), // topic -> Set<subscriptionId>
-      subscribingTopics: new Set(),
+      workspaceKeys: new Set([initialRecord.workspaceKey]),
+      subscriptionsByWorkspace: new Map(), // wsKey -> Map<topic, Set<subscriptionId>>
+      subscribingByWorkspace: new Map(), // wsKey -> Set<topic>
     };
     wsClients.add(client);
 
@@ -684,6 +722,7 @@ function createOpenZCodeServer(options = {}) {
           { workspace: msg.workspace, workspaceKey: msg.workspaceKey },
           client.workspaceKey
         );
+        client.workspaceKeys.add(record.workspaceKey);
         const result = await dispatchRpcMethod(msg.method, msg.params, { record, client });
         if (hasId) {
           conn.sendJson({ jsonrpc: "2.0", id: msg.id, result: result === undefined ? null : result });
