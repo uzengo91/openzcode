@@ -688,6 +688,8 @@ test("sandbox.js: detectSandbox caching, Linux bwrap, macOS sandbox-exec, Window
   assert.equal(winSb.available, false);
 
   // Linux bwrap args: plan keeps workspace --ro-bind AFTER /tmp bind!
+  const expectedTmp = path.resolve("/tmp");
+  const expectedMyWs = path.resolve("/tmp/my-ws");
   const bwrapPlan = buildBwrapArgs({
     workspace: "/tmp/my-ws",
     mode: "plan",
@@ -696,10 +698,10 @@ test("sandbox.js: detectSandbox caching, Linux bwrap, macOS sandbox-exec, Window
     env: {},
     skipExistsCheck: true,
   });
-  const tmpBindIdx = bwrapPlan.indexOf("/tmp");
+  const tmpBindIdx = bwrapPlan.indexOf(expectedTmp);
   const roWsIdx = bwrapPlan.lastIndexOf("--ro-bind");
-  assert.ok(roWsIdx > tmpBindIdx, "plan mode must mount workspace --ro-bind after /tmp");
-  assert.equal(bwrapPlan[roWsIdx + 1], "/tmp/my-ws");
+  assert.ok(tmpBindIdx !== -1 && roWsIdx > tmpBindIdx, "plan mode must mount workspace --ro-bind after /tmp");
+  assert.equal(bwrapPlan[roWsIdx + 1], expectedMyWs);
 
   const bwrapAuto = wrapCommand({
     command: "echo ok",
@@ -713,7 +715,7 @@ test("sandbox.js: detectSandbox caching, Linux bwrap, macOS sandbox-exec, Window
   assert.equal(bwrapAuto.wrapped, true);
   assert.equal(bwrapAuto.backend, "bwrap");
   assert.equal(bwrapAuto.file, "bwrap");
-  assert.ok(bwrapAuto.args.includes("/tmp/my-ws"));
+  assert.ok(bwrapAuto.args.includes(expectedMyWs));
   assert.equal(bwrapAuto.args.at(-1), "echo ok");
 
   // Full mode bypasses sandbox completely.
@@ -728,6 +730,12 @@ test("sandbox.js: detectSandbox caching, Linux bwrap, macOS sandbox-exec, Window
   assert.equal(fullWrap.backend, "none");
 
   // macOS Seatbelt profile: plan denies workspace after /tmp; ask/auto allows workspace; quotes escaped.
+  const escSbpl = (p) => String(p).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const expectedCache = escSbpl(path.resolve("/Users/u/.cache"));
+  const expectedQuotedWs = escSbpl(path.resolve('/tmp/ws "quoted"'));
+  const expectedMacWs = escSbpl(path.resolve("/tmp/ws"));
+
   const sbplPlan = buildSeatbeltProfile({
     workspace: '/tmp/ws "quoted"',
     mode: "plan",
@@ -738,8 +746,11 @@ test("sandbox.js: detectSandbox caching, Linux bwrap, macOS sandbox-exec, Window
   assert.match(sbplPlan, /\(deny file-write\*\)/);
   assert.match(sbplPlan, /\(allow file-write\* \(subpath "\/tmp"\)\)/);
   assert.match(sbplPlan, /\(allow file-write\* \(subpath "\/var\/folders\/tmp"\)\)/);
-  assert.match(sbplPlan, /\(allow file-write\* \(subpath "\/Users\/u\/\.cache"\)\)/);
-  assert.ok(sbplPlan.lastIndexOf('(deny file-write* (subpath "/tmp/ws \\"quoted\\""))') > sbplPlan.indexOf('(allow file-write* (subpath "/tmp"))'));
+  assert.match(sbplPlan, new RegExp(`\\(allow file-write\\* \\(subpath "${escRe(expectedCache)}"\\)\\)`));
+  assert.ok(
+    sbplPlan.lastIndexOf(`(deny file-write* (subpath "${expectedQuotedWs}"))`) >
+    sbplPlan.indexOf('(allow file-write* (subpath "/tmp"))')
+  );
 
   const macWrap = wrapCommand({
     command: "ls",
@@ -752,7 +763,7 @@ test("sandbox.js: detectSandbox caching, Linux bwrap, macOS sandbox-exec, Window
   assert.equal(macWrap.wrapped, true);
   assert.equal(macWrap.backend, "sandbox-exec");
   assert.equal(macWrap.args[0], "-p");
-  assert.match(macWrap.args[1], /\(allow file-write\* \(subpath "\/tmp\/ws"\)\)/);
+  assert.match(macWrap.args[1], new RegExp(`\\(allow file-write\\* \\(subpath "${escRe(expectedMacWs)}"\\)\\)`));
 
   // Explicit disable via env or config
   const envDisabled = wrapCommand({
@@ -976,5 +987,47 @@ test("runAgentTurn records checkpoints for write_file and returns assistantText"
     }
   } finally {
     h.cleanup();
+  }
+});
+
+test("checkpoint/list rejects cross-workspace enumeration when sessionId is omitted", async () => {
+  const cfgDir = makeTempDir("openzcode-p2-cp-sec-cfg-");
+  const wsDir = makeTempDir("openzcode-p2-cp-sec-ws-");
+  const otherDir = makeTempDir("openzcode-p2-cp-sec-other-");
+  const entry = fileURLToPath(new URL("../src/index.js", import.meta.url));
+
+  const proc = spawn(process.execPath, [entry, "app-server", "--stdio"], {
+    env: {
+      ...process.env,
+      OPENZCODE_CONFIG_DIR: cfgDir,
+      OPENZCODE_WORKSPACE: wsDir,
+      OPENZCODE_AUTOMATION_TICK_MS: "60000",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const rpc = createRpc({ input: proc.stdout, output: proc.stdin });
+
+  try {
+    await rpc.request("initialize", {});
+
+    // Passing defaultWorkspace itself (even with trailing separator) is allowed.
+    const sameRes = await rpc.request("checkpoint/list", { workspace: `${wsDir}${path.sep}` });
+    assert.deepEqual(sameRes, { checkpoints: [] });
+
+    // Passing an arbitrary other directory must be rejected with -32003.
+    await assert.rejects(
+      () => rpc.request("checkpoint/list", { workspace: otherDir }),
+      (err) => err && err.code === -32003 && /defaultWorkspace|access denied/i.test(err.message)
+    );
+  } finally {
+    rpc.close();
+    proc.stdin.end();
+    await new Promise((resolve) => {
+      const t = setTimeout(() => { proc.kill("SIGKILL"); resolve(); }, 3000);
+      proc.once("exit", () => { clearTimeout(t); resolve(); });
+    });
+    fs.rmSync(cfgDir, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+    fs.rmSync(otherDir, { recursive: true, force: true });
   }
 });

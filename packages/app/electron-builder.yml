@@ -1,0 +1,83 @@
+appId: com.openzcode.desktop
+productName: OpenZCode
+copyright: Copyright © OpenZCode Contributors
+
+directories:
+  output: dist
+  buildResources: build
+
+# Application source bundled inside app.asar.
+files:
+  - main.js
+  - preload.js
+  - package.json
+  - host/**/*
+  - renderer/**/*
+  - "!**/*.test.*"
+  - "!test/**/*"
+
+# Runtime resources staged into .desktop-stage/ by scripts/build-desktop.mjs:
+#   openzcode.cjs   single-file CLI/app-server artifact
+#   shared/         @openzcode/shared (package.json + src)
+#   host/           @openzcode/host (package.json + src)
+#   server/         @openzcode/server (package.json + src)
+#   ui/dist/        @openzcode/ui static bundle (included when built)
+#   bin/            POSIX + Windows launchers
+extraResources:
+  - from: .desktop-stage
+    to: .
+    filter:
+      - "**/*"
+
+# Code signing and notarization strictly use CI/environment variables (never commit certs/keys):
+#   macOS:   CSC_LINK, CSC_KEY_PASSWORD, APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID
+#            (or APPLE_API_KEY, APPLE_API_KEY_ID, APPLE_API_ISSUER)
+#   Windows: WIN_CSC_LINK, WIN_CSC_KEY_PASSWORD (or CSC_LINK, CSC_KEY_PASSWORD)
+# scripts/build-desktop.mjs enables -c.mac.notarize=true automatically when Apple env vars are set.
+mac:
+  category: public.app-category.developer-tools
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  notarize: false
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+
+dmg:
+  artifactName: "${productName}-${version}-${arch}.dmg"
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+        - arm64
+  artifactName: "${productName}-Setup-${version}-${arch}.${ext}"
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  perMachine: false
+
+linux:
+  category: Development
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
+  artifactName: "${productName}-${version}-${arch}.${ext}"
+
+publish:
+  provider: github
+  owner: uzengo91
+  repo: openzcode
+  releaseType: release

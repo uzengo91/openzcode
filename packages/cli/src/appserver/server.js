@@ -49,7 +49,7 @@ function resolveWorkspace(p) {
   return ws.replace(/^~(?=$|\/)/, os.homedir());
 }
 
-function runAppServer() {
+function runAppServer({ allowCrossWorkspace = false } = {}) {
   ensureDirs();
   process.title = "openzcode-app-server";
   const baseDir = dirs().base;
@@ -1017,7 +1017,19 @@ function runAppServer() {
         }),
       };
     }
-    const ws = p.workspace ? resolveWorkspace(p.workspace) : defaultWorkspace;
+    const hasWorkspace = p.workspace !== undefined && p.workspace !== null && String(p.workspace) !== "";
+    const ws = hasWorkspace ? resolveWorkspace(p.workspace) : defaultWorkspace;
+    if (
+      hasWorkspace &&
+      !allowCrossWorkspace &&
+      workspaceKey(ws) !== workspaceKey(defaultWorkspace)
+    ) {
+      const err = new Error(
+        `Access denied: checkpoint/list cannot query workspace outside defaultWorkspace (${ws})`
+      );
+      err.code = -32003;
+      throw err;
+    }
     return {
       checkpoints: checkpointStore.listWorkspaceCheckpoints({ workspace: ws }),
     };
