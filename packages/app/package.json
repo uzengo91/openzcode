@@ -6,7 +6,7 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node --test test/app-host-wiring.test.mjs"
+    "test": "node --test test/app-host-wiring.test.mjs test/updater.test.mjs"
   },
   "devDependencies": {
     "electron": "^41.0.3"

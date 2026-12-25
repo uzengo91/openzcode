@@ -11,6 +11,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const { AgentProcessManager } = require("./host/agent-process-manager");
+const { checkForUpdates } = require("./host/updater");
 
 function loadShared() {
   try {
@@ -86,6 +87,15 @@ app.whenReady().then(async () => {
         engineReady: !!(manager && manager.ready),
         protocolVersion: (manager && manager.protocolVersion) || UNIFIED_PROTOCOL_VERSION,
       };
+    }
+    if (method === "app/checkUpdate") {
+      const req = params && typeof params === "object" ? params : {};
+      return checkForUpdates({
+        currentVersion: app.getVersion(),
+        repo: typeof req.repo === "string" ? req.repo : undefined,
+        channel: typeof req.channel === "string" ? req.channel : undefined,
+        allowPrerelease: Boolean(req.allowPrerelease),
+      });
     }
     if (method === "workspace/pick") {
       const r = await dialog.showOpenDialog(win, { properties: ["openDirectory", "createDirectory"] });

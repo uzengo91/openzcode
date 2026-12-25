@@ -7,6 +7,7 @@ on:
 
 jobs:
   test:
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -36,6 +37,10 @@ jobs:
       - name: Build CLI bundle
         run: node scripts/build-cli.mjs
 
+      - name: Desktop packaging dry-run
+        if: matrix.os == 'ubuntu-latest'
+        run: node scripts/build-desktop.mjs --dry-run
+
       - name: Smoke test (no LLM)
         run: node scripts/test-ci.mjs 2>&1 | tee ci-output.txt
         shell: bash
@@ -63,6 +68,7 @@ jobs:
 
   ui:
     name: UI typecheck, build & test
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
