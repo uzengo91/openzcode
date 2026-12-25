@@ -16,7 +16,7 @@
 //       └── README.md / README.en.md / LICENSE
 import fs from "node:fs";
 import path from "node:path";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -91,6 +91,16 @@ cp(path.join(ROOT, "bin/openzcode"), binPosixDest);
 fs.chmodSync(binPosixDest, 0o755);
 cp(path.join(ROOT, "bin/openzcode.cmd"), path.join(stageDir, "bin", "openzcode.cmd"));
 
-execSync(`cd "${path.join(ROOT, "release")}" && zip -qr "${path.basename(outZip)}" openzcode`, { stdio: "inherit" });
+const releaseDir = path.join(ROOT, "release");
+if (process.platform === "win32") {
+  const psQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+  const psCmd = `Compress-Archive -Path ${psQuote(stageDir)} -DestinationPath ${psQuote(outZip)} -Force`;
+  execFileSync("powershell.exe", ["-NoProfile", "-Command", psCmd], { stdio: "inherit" });
+} else {
+  execFileSync("zip", ["-qr", path.basename(outZip), "openzcode"], {
+    cwd: releaseDir,
+    stdio: "inherit",
+  });
+}
 const size = fs.statSync(outZip).size;
 console.log(`✓ ${path.basename(outZip)} (${(size / 1024).toFixed(1)} KB)`);
