@@ -86,7 +86,14 @@ export interface OpenZCodeServerOptions {
   keepWarmMs?: number;
   maxPayloadBytes?: number;
   ptyModule?: { spawn: (...args: unknown[]) => unknown } | null;
-  allowedWorkspaces?: readonly string[];
+  allowedWorkspaces?: readonly string[] | "*";
+  allowRemote?: boolean;
+  remoteCli?: string;
+  sshBin?: string;
+  wslBin?: string;
+  dockerBin?: string;
+  spawnImpl?: (...args: unknown[]) => unknown;
+  execFileImpl?: (...args: unknown[]) => unknown;
 }
 
 export interface OpenZCodeServerAddress {

@@ -1,40 +1,17 @@
 "use strict";
 
 const {
-  createLocalScope,
-  normalizeWorkspacePath,
   workspaceKey: computeWorkspaceKey,
 } = require("./shared-ref");
 const { RuntimeHandle } = require("./runtime-handle");
 const { SessionDataLayer } = require("./session-layer");
+const { isRemoteUri, parseWorkspaceScope } = require("./remote/remote-scope");
+const { RemoteRuntimeHandle } = require("./remote/remote-handle");
 
 const DEFAULT_KEEP_WARM_MS = 30_000;
 
 function normalizeScope(scope) {
-  if (typeof scope === "string") {
-    const normalized = createLocalScope(scope);
-    if (!normalized.workspacePath) {
-      throw new TypeError("Workspace scope requires a non-empty workspacePath");
-    }
-    return normalized;
-  }
-  if (!scope || typeof scope !== "object") {
-    throw new TypeError("Workspace scope must be a path string or WorkspaceScope object");
-  }
-  const normalized = {
-    ...scope,
-    kind: typeof scope.kind === "string" && scope.kind.trim() ? scope.kind.trim() : "local",
-    workspacePath: normalizeWorkspacePath(scope.workspacePath),
-  };
-  if (typeof normalized.workspaceIdentity === "string") {
-    const trimmed = normalized.workspaceIdentity.trim();
-    if (trimmed) normalized.workspaceIdentity = trimmed;
-    else delete normalized.workspaceIdentity;
-  }
-  if (!computeWorkspaceKey(normalized)) {
-    throw new TypeError("Workspace scope requires a non-empty workspacePath or workspaceIdentity");
-  }
-  return normalized;
+  return parseWorkspaceScope(scope);
 }
 
 /**
@@ -42,7 +19,8 @@ function normalizeScope(scope) {
  * - Switching workspaces never kills active runtimes.
  * - Reference-counted `acquire(scope)` / `release()`.
  * - Keeps idle workspaces warm for `keepWarmMs` (default 30s) before graceful shutdown.
- * - Supports custom `createHandle` / `createSessionLayer` factories for testing and remote transports (SSH/WSL).
+ * - Routes `local` scopes to `RuntimeHandle` and `ssh`/`wsl`/`docker` scopes to `RemoteRuntimeHandle`.
+ * - Supports custom `createHandle` / `createSessionLayer` factories for testing and remote transports.
  */
 class WorkspaceProcessPool {
   constructor(options = {}) {
@@ -56,10 +34,8 @@ class WorkspaceProcessPool {
     this._createHandle =
       typeof options.createHandle === "function"
         ? options.createHandle
-        : (scope, ctx) =>
-            new RuntimeHandle({
-              ...this._handleOptions,
-              scope,
+        : (scope, ctx) => {
+            const commonCallbacks = {
               onEvent: (method, params) => {
                 if (this._handleOptions.onEvent) this._handleOptions.onEvent(method, params);
                 if (this._onEvent) this._onEvent(ctx.workspaceKey, method, params);
@@ -68,7 +44,23 @@ class WorkspaceProcessPool {
                 if (this._handleOptions.onStatus) this._handleOptions.onStatus(status);
                 if (this._onStatus) this._onStatus(ctx.workspaceKey, status);
               },
+            };
+            if (scope.kind && scope.kind !== "local") {
+              const remoteOpts = {
+                ...this._handleOptions,
+                ...(ctx.remoteCli ? { remoteCli: ctx.remoteCli } : {}),
+                scope,
+                ...commonCallbacks,
+              };
+              delete remoteOpts.cliPath;
+              return new RemoteRuntimeHandle(remoteOpts);
+            }
+            return new RuntimeHandle({
+              ...this._handleOptions,
+              scope,
+              ...commonCallbacks,
             });
+          };
 
     this._createSessionLayer =
       typeof options.createSessionLayer === "function"
@@ -81,6 +73,35 @@ class WorkspaceProcessPool {
 
     this._entries = new Map();
     this._shuttingDown = false;
+  }
+
+  _resolveLookupKey(scope) {
+    if (typeof scope === "string") {
+      const trimmed = scope.trim();
+      if (!trimmed) return "";
+      if (this._entries.has(trimmed)) return trimmed;
+      if (isRemoteUri(trimmed)) {
+        try {
+          return parseWorkspaceScope(trimmed).workspaceIdentity;
+        } catch {
+          return "";
+        }
+      }
+      return computeWorkspaceKey(trimmed);
+    }
+    if (scope && typeof scope === "object") {
+      if (typeof scope.workspaceIdentity === "string" && scope.workspaceIdentity.trim()) {
+        return scope.workspaceIdentity.trim();
+      }
+      if (scope.kind && scope.kind !== "local") {
+        try {
+          return parseWorkspaceScope(scope).workspaceIdentity;
+        } catch {
+          return "";
+        }
+      }
+    }
+    return computeWorkspaceKey(scope);
   }
 
   _clearKeepWarm(entry) {
@@ -126,9 +147,13 @@ class WorkspaceProcessPool {
    * Acquire a reference-counted lease for `scope`.
    * Concurrent acquires for the same workspace key share a single spawn/start.
    */
-  async acquire(scope) {
+  async acquire(scope, acquireOpts = {}) {
     const normalizedScope = normalizeScope(scope);
-    const key = computeWorkspaceKey(normalizedScope);
+    const key = normalizedScope.workspaceIdentity || computeWorkspaceKey(normalizedScope);
+    const remoteCli =
+      acquireOpts && typeof acquireOpts.remoteCli === "string" && acquireOpts.remoteCli.trim()
+        ? acquireOpts.remoteCli
+        : undefined;
 
     let entry;
     while (true) {
@@ -143,7 +168,11 @@ class WorkspaceProcessPool {
     }
 
     if (!entry) {
-      const handle = this._createHandle(normalizedScope, { workspaceKey: key });
+      const handle = this._createHandle(normalizedScope, {
+        workspaceKey: key,
+        scope: normalizedScope,
+        ...(remoteCli ? { remoteCli } : {}),
+      });
       const sessionLayer = this._createSessionLayer(handle, {
         workspaceKey: key,
         scope: normalizedScope,
@@ -186,7 +215,7 @@ class WorkspaceProcessPool {
     if (entry.closing) {
       // Closed while waiting to start; retry once for a clean handle if not shutting down.
       if (!this._shuttingDown) {
-        return this.acquire(normalizedScope);
+        return this.acquire(normalizedScope, acquireOpts);
       }
       throw new Error(`Workspace runtime closed while acquiring: ${key}`);
     }
@@ -228,12 +257,12 @@ class WorkspaceProcessPool {
   }
 
   has(scope) {
-    const key = computeWorkspaceKey(scope);
+    const key = this._resolveLookupKey(scope);
     return Boolean(key && this._entries.has(key));
   }
 
   get(scope) {
-    const key = computeWorkspaceKey(scope);
+    const key = this._resolveLookupKey(scope);
     if (!key) return undefined;
     const entry = this._entries.get(key);
     if (!entry) return undefined;
@@ -264,7 +293,7 @@ class WorkspaceProcessPool {
   }
 
   async closeWorkspace(scope) {
-    const key = computeWorkspaceKey(scope);
+    const key = this._resolveLookupKey(scope);
     if (!key) return false;
     const entry = this._entries.get(key);
     if (!entry) return false;
