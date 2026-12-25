@@ -1,0 +1,63 @@
+name: Windows Visual E2E
+
+on:
+  workflow_dispatch:
+
+jobs:
+  windows-visual:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies (with real Windows Electron binary)
+        run: npm install --no-audit --no-fund
+
+      - name: Build UI workbench (packages/ui/dist)
+        run: |
+          npm --prefix packages/ui ci --no-audit --no-fund
+          npm run build:ui
+
+      - name: Build CLI bundle
+        run: node scripts/build-cli.mjs
+
+      - name: Package Windows release bundle
+        run: node scripts/package-release.mjs
+
+      - name: Install OpenZCode release bundle to clean directory
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem release\openzcode-*-bundle.zip | Select-Object -First 1
+          if (-not $zip) { throw "Release bundle zip not found" }
+          $dest = "C:\openzcode-installed"
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Expand-Archive -Path $zip.FullName -DestinationPath $dest -Force
+          Get-ChildItem "$dest\openzcode" | Format-Table Name, Length
+          & "$dest\openzcode\bin\openzcode.cmd" --version
+
+      - name: Install Playwright Chromium for Web ADE visual testing
+        run: npx --prefix packages/cli playwright-core install chromium
+
+      - name: Run visual E2E tests (Web ADE + Electron Desktop + OS screenshot)
+        shell: pwsh
+        env:
+          OPENZCODE_INSTALLED_DIR: C:\openzcode-installed\openzcode
+          OPENZCODE_DEMO_REPO: C:\openzcode-demo-repo
+          OPENZCODE_OUT_DIR: ${{ github.workspace }}\artifacts\windows-visual
+          OPENZCODE_VISUAL_CONFIG_DIR: C:\openzcode-visual-cfg
+        run: node scripts/windows-visual-e2e.mjs
+
+      - name: Upload Windows visual test screenshots and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-visual-test-report
+          path: artifacts/windows-visual/
+          if-no-files-found: warn
+          retention-days: 14
