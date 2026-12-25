@@ -595,7 +595,13 @@ function runAppServer() {
 
   /* ------------- v2.0 unified kernel RPC ------------- */
 
-  rpc.on("v2/command", guard((p) => inbox.dispatch(p)));
+  rpc.on("v2/command", guard(async (p) => {
+    const res = await inbox.dispatchWithMeta(p);
+    if (res && res.data !== undefined) {
+      return { ...res.ack, data: res.data };
+    }
+    return res.ack;
+  }));
 
   rpc.on("v2/subscribe", guard((p) => projectionStore.subscribe(p, (frame) => {
     if (!rpc.isClosed()) rpc.notify("v2/projection", frame);

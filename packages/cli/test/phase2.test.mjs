@@ -839,7 +839,9 @@ test("app-server subprocess exposes sandbox/status, checkpoint/list, and real ap
 
   const rpc = createRpc({ input: proc.stdout, output: proc.stdin });
   const events = [];
+  const rewindNotifications = [];
   rpc.on("session/event", (msg) => events.push(msg));
+  rpc.on("checkpoint/rewound", (msg) => rewindNotifications.push(msg));
 
   try {
     await rpc.request("initialize", {});
@@ -880,6 +882,9 @@ test("app-server subprocess exposes sandbox/status, checkpoint/list, and real ap
       payload: { checkpointId: cp.id, dryRun: true },
     }));
     assert.equal(dryAck.status, "accepted");
+    assert.equal(dryAck.data?.dryRun, true);
+    assert.deepEqual(dryAck.data?.wouldRestore, ["app.txt"]);
+    assert.deepEqual(dryAck.data?.wouldDelete, []);
     assert.equal(fs.readFileSync(fileA, "utf8"), "after-rpc");
 
     const rewAck = await rpc.request("v2/command", shared.createCommandEnvelope({
@@ -890,7 +895,13 @@ test("app-server subprocess exposes sandbox/status, checkpoint/list, and real ap
       payload: { checkpointId: cp.id },
     }));
     assert.equal(rewAck.status, "accepted");
+    assert.equal(rewAck.data?.dryRun, false);
+    assert.deepEqual(rewAck.data?.restored, ["app.txt"]);
+    assert.deepEqual(rewAck.data?.deleted, []);
     assert.equal(fs.readFileSync(fileA, "utf8"), "before-rpc");
+    await waitFor(() => rewindNotifications.length >= 2);
+    assert.ok(rewindNotifications.some((n) => n.dryRun === true && n.wouldRestore?.[0] === "app.txt"));
+    assert.ok(rewindNotifications.some((n) => n.dryRun === false && n.restored?.[0] === "app.txt"));
 
     const wsList = await rpc.request("checkpoint/list", {});
     assert.equal(wsList.checkpoints.length, 1);
