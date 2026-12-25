@@ -250,7 +250,7 @@ function stageDesktopResources(opts) {
   });
 
   // 2. Runtime workspace packages (skipping test/ and node_modules/)
-  for (const pkgName of ["shared", "host", "server"]) {
+  for (const pkgName of ["shared", "host", "server", "channels"]) {
     const dest = stageRuntimePackage(pkgName, opts.stageDir);
     entries.push({
       name: pkgName,

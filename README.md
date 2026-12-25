@@ -66,14 +66,17 @@ cd app && npm install && npx electron .   # 桌面 App
                                    └── 存储: SQLite(node:sqlite, WAL) + rollout/*.jsonl
 ```
 
-## 功能清单（Phase 2）
+## 功能清单（Phase 2 & Phase 3）
 
 - **Agent 循环**：系统提示注入（含 AGENTS.md/CLAUDE.md 自动加载）→ 流式请求 → 工具调用 → 结果回填 → 多轮迭代（上限可配）
 - **GoalRunner（自主目标闭环）**：`/goal <text> [--verify ...] [--max-rounds N]` 驱动多轮目标执行与验证检查
-- **FileCheckpoint（本地文件快照与回滚）**：纯本地内容寻址快照（不污染 git），支持 `checkpoint/list`、`applyFileRewind`（含 dry-run 预演）与 `checkpoint/rewound` 事件
+- **FileCheckpoint（本地文件快照与回滚）**：纯本地内容寻址快照（不污染 git），支持 `checkpoint/list`（含 `-32003` 越界保护）、`applyFileRewind`（含 dry-run 预演）与 `checkpoint/rewound` 事件
 - **OS 原生沙箱（`sandbox.js`）**：Linux `bwrap` / macOS `sandbox-exec` 强制隔离（缺失工具或 Windows 自动降级 `restricted`），通过 `sandbox/status` 查询并按 `plan/ask/auto/full` 映射策略
 - **内置终端（`TerminalManager`）**：`@openzcode/host` 内置终端管理（可选 `node-pty`，默认零原生依赖回退 `child_process.spawn`），支持 `terminal/create|write|resize|kill|list` 与进程组回收
-- **Web 网关与三栏 ADE UI**：`packages/server`（零外部依赖 HTTP + RFC 6455 WebSocket、令牌鉴权、静态防穿越、跨工作区订阅分桶）+ `packages/ui`（三栏 React 工作台：会话流、文件树、Git Diff、终端、预览；保留独立 `package-lock.json`）
+- **远程工作区（SSH / WSL / Docker）**：`@openzcode/host` `src/remote/` 提供零 shell 拼接远端工作区适配（纯 argv + `quotePosixArg`、`normalizeRemotePath` 防穿越、`workspaceIdentity` 防碰撞）
+- **Web 网关与三栏 ADE UI**：`packages/server`（零外部依赖 HTTP + RFC 6455 WebSocket、令牌鉴权、默认 `allowedWorkspaces` 收敛与 `allowRemote: false` fail-closed `403`/`-32003`、静态防穿越、跨工作区订阅分桶）+ `packages/ui`（三栏 React 工作台：会话流、文件树、Git Diff、终端、预览；保留独立 `package-lock.json`）
+- **Bot 远程渠道（`@openzcode/channels`）**：零外部依赖 Telegram / Feishu / WeChat Webhook 适配器与 `ServerChannelBridge`（原生 WebSocket `web-remote-replayable` 直连 `@openzcode/server`）；陌生人默认拒绝、一次性配对码（SHA-256 + TTL + 限流 + `timingSafeEqual`）、`channels-bindings.json` 原子 `0600` 持久化、验签防重放与 LRU 去重
+- **桌面分发与安全更新**：`packages/app/host/updater.js`（严格 SemVer 2.0.0、强制 HTTPS + GitHub 域名白名单 + 重定向复核、`timingSafeEqual` SHA-256 校验）、`packages/app/electron-builder.yml` 与 `scripts/build-desktop.mjs` 跨平台打包脚手架
 - **内置工具 10 个**：`bash`、`read_file`、`write_file`、`edit_file`(str_replace 语义)、`list_dir`、`glob`、`grep`(优先 ripgrep)、`todo_write`、`web_fetch`、`skill`
 - **权限模型**：ask 模式下危险操作（bash/写/编辑）产生 `permission_request` 事件 → GUI 审批卡（允许/本会话总是允许/拒绝）或 TUI y/n/a；`full`（兼容 `yolo`）全放行；非交互且无 `--yolo` 时拒绝危险操作
 - **存储双写**：`~/.openzcode/db.sqlite`（session/message/todo/model_usage/tool_usage/permission，WAL）+ `rollout/<sessId>.jsonl`；`node:sqlite` 不可用时自动回退 JSON 存储
@@ -200,8 +203,8 @@ openzcode marketplace add my-src /path/to/dir   # 或 https URL
 
 ## CI / Release
 
-- **CI**（`.github/workflows/ci.yml`）：push/PR → 安装（跳过 Electron 二进制）→ 构建 bundle → 无 LLM 冒烟测试 →（可选，配置了 `OPENZCODE_TEST_API_KEY` secret 时）真实 LLM E2E → 上传产物。
-- **Release**（`.github/workflows/release.yml`）：推送 `v*` tag → 安装（跳过 Electron 二进制）→ 构建 Node 单内核 bundle → 无 LLM 冒烟测试 → 打包 `openzcode-v*-bundle.zip` 与插件市场 zip → 自动创建 GitHub Release 并附产物（不再构建或打包 Rust 内核）。
+- **CI**（`.github/workflows/ci.yml`）：push/PR → 安装（跳过 Electron 二进制）→ 构建 bundle → 无 LLM 冒烟测试 + `test:unit` / `app` / `ui` 单测 →（可选，配置了 `OPENZCODE_TEST_API_KEY` secret 时）真实 LLM E2E → 上传产物。
+- **Release**（`.github/workflows/release.yml`）：推送 `v*` tag → 安装（跳过 Electron 二进制）→ 构建 Node 单内核 bundle → 桌面打包 dry-run → 无 LLM 冒烟测试 → 打包 `openzcode-v*-bundle.zip`（含 `channels/`、`server/`、`shared/`、`host/`，构建 UI 时含 `ui/dist/`）与插件市场 zip → 可选桌面安装包构建（仅当 `vars.ENABLE_DESKTOP_SIGNING == 'true'` 时由 `scripts/build-desktop.mjs` + `packages/app/electron-builder.yml` 产物聚合发布）→ 自动创建 GitHub Release 并附产物。
 
 ## 与完整版 ZCode 的差距（有意裁剪）
 

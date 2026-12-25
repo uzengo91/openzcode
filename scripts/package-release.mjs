@@ -8,6 +8,7 @@
 //       ├── shared/                @openzcode/shared runtime modules (package.json + src)
 //       ├── host/                  @openzcode/host runtime modules (package.json + src, if present)
 //       ├── server/                @openzcode/server HTTP+WS gateway (package.json + src)
+//       ├── channels/              @openzcode/channels bot adapters & bridge (package.json + src)
 //       ├── ui/dist/               @openzcode/ui static bundle (when built)
 //       ├── app/                   Electron GUI (run: cd app && npm i && npx electron .)
 //       ├── examples/              user-facing extension examples
@@ -60,6 +61,7 @@ fs.cpSync(path.join(ROOT, "marketplace"), path.join(stageDir, "marketplace"), { 
 copyRuntimePkg("shared");
 copyRuntimePkg("host");
 copyRuntimePkg("server");
+copyRuntimePkg("channels");
 
 const uiDistSrc = path.join(ROOT, "packages/ui/dist");
 if (fs.existsSync(uiDistSrc) && fs.statSync(uiDistSrc).isDirectory()) {
