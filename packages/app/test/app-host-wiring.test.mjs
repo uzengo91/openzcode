@@ -310,4 +310,57 @@ describe("packages/app thin shell host wiring", () => {
       message: "expected CLI subprocess to exit cleanly on shutdown()",
     });
   });
+
+  it("routes terminal/* via TerminalManager and checkpoint/list + sandbox/status via engine", async () => {
+    const { wsA, events, manager } = createTestEnv({ keepWarmMs: 500 });
+
+    await manager.start(wsA);
+
+    const created = await manager.rpcCall("terminal/create", { cols: 80, rows: 24 });
+    assert.ok(created.terminalId);
+    const marker = `TERM_OK_${Date.now()}`;
+    const nl = process.platform === "win32" ? "\r\n" : "\n";
+
+    await manager.rpcCall("terminal/write", {
+      terminalId: created.terminalId,
+      data: `echo ${marker}${nl}`,
+    });
+
+    await waitFor(
+      () =>
+        events.some(
+          (e) =>
+            e.method === "terminal/data" &&
+            e.params?.terminalId === created.terminalId &&
+            String(e.params?.data || "").includes(marker)
+        ),
+      { timeoutMs: 5000, message: "expected terminal/data event containing marker" }
+    );
+
+    const listRes = await manager.rpcCall("terminal/list", {});
+    assert.ok(Array.isArray(listRes.terminals));
+    assert.ok(listRes.terminals.some((t) => t.terminalId === created.terminalId));
+
+    const killed = await manager.rpcCall("terminal/kill", { terminalId: created.terminalId });
+    assert.equal(killed.ok, true);
+    await waitFor(
+      () =>
+        events.some(
+          (e) =>
+            e.method === "terminal/exit" &&
+            e.params?.terminalId === created.terminalId
+        ),
+      { timeoutMs: 5000, message: "expected terminal/exit event after terminal/kill" }
+    );
+
+    const checkpoints = await manager.rpcCall("checkpoint/list", {});
+    assert.ok(Array.isArray(checkpoints.checkpoints));
+
+    const sandbox = await manager.rpcCall("sandbox/status", {});
+    assert.equal(typeof sandbox.platform, "string");
+    assert.equal(typeof sandbox.backend, "string");
+    assert.equal(typeof sandbox.available, "boolean");
+
+    await manager.shutdown();
+  });
 });

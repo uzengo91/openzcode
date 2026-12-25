@@ -24,4 +24,10 @@ contextBridge.exposeInMainWorld("openzcode", {
   onAutomationStatus: (cb) => subscribeChannel("automation/status", cb),
   // Engine stdout/stderr log notifications
   onLog: (cb) => subscribeChannel("engine/log", cb),
+  // Terminal stream output from @openzcode/host TerminalManager
+  onTerminalData: (cb) => subscribeChannel("terminal/data", cb),
+  // Terminal exit events from @openzcode/host TerminalManager
+  onTerminalExit: (cb) => subscribeChannel("terminal/exit", cb),
+  // File checkpoint rewind notifications from the engine
+  onCheckpointRewound: (cb) => subscribeChannel("checkpoint/rewound", cb),
 });

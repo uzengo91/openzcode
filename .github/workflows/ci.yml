@@ -27,8 +27,11 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1" # CI 只构建/测试 CLI, 无需 Electron 二进制
 
-      - name: Unit tests (shared, host, cli)
-        run: node --test packages/shared/test/shared.test.mjs packages/host/test/host.test.mjs packages/cli/test/runtime.test.mjs
+      - name: Unit tests
+        run: |
+          npm run test:unit
+          npm --prefix packages/app test
+        shell: bash
 
       - name: Build CLI bundle
         run: node scripts/build-cli.mjs
@@ -57,3 +60,18 @@ jobs:
         with:
           name: openzcode-${{ matrix.os }}
           path: packages/cli/dist/openzcode.cjs
+
+  ui:
+    name: UI typecheck, build & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packages/ui/package-lock.json
+
+      - name: UI typecheck, build & test
+        run: npm --prefix packages/ui ci --no-audit --no-fund && npm run typecheck:ui && npm run build:ui && npm run test:ui

@@ -2,10 +2,53 @@
 //   openzcode                       interactive TUI
 //   openzcode -p "task" [--yolo]    one-shot print mode
 //   openzcode app-server --stdio    JSON-RPC server driven by the desktop App
+//   openzcode --web [options]       standalone HTTP + WebSocket ADE server
 //   openzcode provider add|list|use|remove|test
 //   openzcode config get|set
 //   openzcode --version
 "use strict";
+
+function loadWebServerCli() {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const { createRequire } = require("node:module");
+  const runtimeRequire = createRequire(__filename);
+  const candidates = [
+    "@openzcode/server",
+    path.resolve(__dirname, "..", "..", "server", "src", "cli.js"), // repo: packages/cli/{src,dist} -> packages/server/src/cli.js
+    path.resolve(__dirname, "server", "src", "cli.js"),             // release: <root>/openzcode.cjs -> <root>/server/src/cli.js
+  ];
+  for (const candidate of candidates) {
+    let resolved = candidate;
+    if (candidate.startsWith("@")) {
+      try {
+        resolved = runtimeRequire.resolve(candidate);
+      } catch (err) {
+        if (err && err.code === "MODULE_NOT_FOUND") continue;
+        throw err;
+      }
+    } else if (!fs.existsSync(candidate)) {
+      continue;
+    }
+    const mod = runtimeRequire(resolved);
+    if (mod && typeof mod.startServerFromArgs === "function") {
+      return mod;
+    }
+  }
+  return null;
+}
+
+async function cmdWeb(args) {
+  const mod = loadWebServerCli();
+  if (!mod) {
+    console.error(
+      "✗ 未找到 @openzcode/server（已探测 @openzcode/server、packages/server/src/cli.js、server/src/cli.js）。\n" +
+      "  请使用包含 server/ 的完整 release 包，或在仓库根目录执行 npm install 后重试。"
+    );
+    process.exit(1);
+  }
+  await mod.startServerFromArgs(args);
+}
 
 const configStore = require("./config");
 const { testProvider } = require("./llm/client");
@@ -22,12 +65,14 @@ const { runAgentTurn } = require("./agent/loop");
 const { VERSION, APP_NAME } = require("./version");
 
 function usage() {
-  console.log(`${APP_NAME} v${VERSION} — 单二进制双形态编码 Agent (CLI + Electron App)
+  console.log(`${APP_NAME} v${VERSION} — 单内核多形态编码 Agent (CLI + Electron App + Web Server)
 
 用法:
   openzcode                       交互式终端模式
   openzcode -p "<任务>" [--yolo]  单次执行并打印结果
   openzcode app-server --stdio    以 JSON-RPC(stdio) 服务模式运行(供桌面 App 驱动)
+  openzcode --web [选项]          启动 Web / 远端 HTTP + WebSocket ADE 服务
+                                  [--workspace dir] [--port N] [--host H] [--token T] [--no-token] [--help]
   openzcode --version             版本
 
 模型服务配置 (provider):
@@ -351,6 +396,11 @@ async function cmdMarketplace(args) {
 
 async function main() {
   const argv = process.argv.slice(2);
+
+  if (argv[0] === "--web") {
+    await cmdWeb(argv.slice(1));
+    return;
+  }
 
   if (argv[0] === "--version" || argv[0] === "-v") {
     console.log(`${APP_NAME} ${VERSION}`);

@@ -7,6 +7,7 @@
 process.title = "openzcode-app";
 
 const { app, BrowserWindow, ipcMain, dialog } = require("electron");
+const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const { AgentProcessManager } = require("./host/agent-process-manager");
@@ -48,7 +49,13 @@ function createWindow() {
       spellcheck: false,
     },
   });
-  win.loadFile(path.join(__dirname, "renderer", "index.html"));
+  const uiDistIndex = path.join(__dirname, "..", "ui", "dist", "index.html");
+  const legacyIndex = path.join(__dirname, "renderer", "index.html");
+  const entryHtml =
+    process.env.OPENZCODE_LEGACY_UI !== "1" && fs.existsSync(uiDistIndex)
+      ? uiDistIndex
+      : legacyIndex;
+  win.loadFile(entryHtml);
   win.on("closed", () => { win = null; });
 }
 
@@ -60,7 +67,8 @@ app.whenReady().then(async () => {
   app.setAccessibilitySupportEnabled(true); // expose AX tree for automation/testing
 
   manager = new AgentProcessManager({
-    // Forwards v2/projection, session/event, mcp/status, automation/status, engine/log.
+    // Forwards v2/projection, session/event, mcp/status, automation/status,
+    // checkpoint/rewound, terminal/data, terminal/exit, engine/log.
     onEvent: (method, params) => broadcast(method, params),
     onStatus: (status) => broadcast("engine/status", status),
   });

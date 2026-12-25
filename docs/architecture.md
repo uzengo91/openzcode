@@ -11,9 +11,10 @@
 | 层级 | 包路径 | 核心职责 | 关键限制 |
 |---|---|---|---|
 | **契约与投影层** | `packages/shared` (`@openzcode/shared`) | 统一协议版本 `2.0`、`workspaceKey` 归一化、严格 LF NDJSON framing、`CommandEnvelope` / `Ack` / `SnapshotFrame` / `DeltaFrame`、纯函数投影 reducer（`createEmptySnapshot` / `applyDeltaOps` / `applyProjectionFrame`）、`IPlatformService` RPC 契约（`PLATFORM_METHODS`） | 零外部依赖；CommonJS + 完整 `.d.ts`；不碰 IO 与进程 |
-| **单内核层** | `packages/cli` | 统一运行时内核（`openzcode.cjs`）：`CommandInbox` 受理与幂等排队、`ProductProjection` 产出权威快照与增量帧、Agent 循环、OpenAI/Anthropic 双协议流式请求、内置工具、权限与阻塞交互、MCP、Skills/Plugins/Commands/Hooks、Memory、Automations、Computer/Browser、双写存储（SQLite WAL + `rollout/*.jsonl`） | 唯一写入权威会话状态的进程；兼容 TUI、`-p` 单发与 `app-server --stdio` |
-| **宿主层** | `packages/host`（由 `packages/app/host/agent-process-manager.js` 演进） | 多工作区进程池（按 `workspaceKey` 托管/复用/回收单内核子进程）、崩溃退避重启、订阅帧转发与 `need_resync` 自动快照重同步、本地平台服务 `IPlatformService`（`fs/list`, `fs/read`, `git/status`, `git/diff`, `terminal/*` 预留, `workspace/pick`, `app/state`） | 不复制 Agent 业务状态机；只做路由、生命周期与平台能力代理 |
-| **表现层** | `packages/app`（以及后续 `packages/server`、`packages/ui`） | `packages/app` 为薄 Electron 壳（窗口、IPC 转发、渲染）；后续 `packages/server` 提供远端/Web 网关（`web-remote-replayable` 订阅档），`packages/ui` 提供可复用 ADE 工作台 | 仅消费投影快照/增量帧并发送命令，不直接修改持久化存储 |
+| **单内核层** | `packages/cli` | 统一运行时内核（`openzcode.cjs`）：`CommandInbox` 受理与幂等排队、`ProductProjection` 产出权威快照与增量帧、`GoalRunner` 自主目标闭环与验证、`FileCheckpoint` 本地内容寻址快照与回滚（`checkpoint/list`、`applyFileRewind`）、`sandbox.js` 跨平台原生命令沙箱（`sandbox/status`、`bwrap`/`sandbox-exec`/受限降级）、Agent 循环、OpenAI/Anthropic 双协议流式请求、内置工具、权限与阻塞交互、MCP、Skills/Plugins/Commands/Hooks、Memory、Automations、Computer/Browser、双写存储（SQLite WAL + `rollout/*.jsonl`） | 唯一写入权威会话状态的进程；兼容 TUI、`-p` 单发、`app-server --stdio` 与 `--web` 引导入口 |
+| **宿主层** | `packages/host`（`@openzcode/host`） | 多工作区进程池（按 `workspaceKey` 托管/复用/回收单内核子进程）、崩溃退避重启、订阅帧转发（含 `checkpoint/rewound`）与 `need_resync` 自动快照重同步、内置 `TerminalManager`（可选 `node-pty`，默认回退 `child_process.spawn`，进程组回收）、本地平台服务 `IPlatformService`（`fs/list`, `fs/read`, `git/status`, `git/diff`, `terminal/create|write|resize|kill|list`, `workspace/pick`, `app/state`） | 不复制 Agent 业务状态机；只做路由、生命周期与平台能力代理 |
+| **网关层** | `packages/server`（`@openzcode/server`） | 零外部依赖独立 HTTP + WebSocket（RFC 6455）ADE 网关（`openzcode --web` / `npm run dev:web`）：复用 `@openzcode/host` `WorkspaceProcessPool` 与 `TerminalManager`、令牌鉴权与 loopback Host 防护、跨工作区订阅分桶、安全静态托管 `packages/ui/dist`（或 release `ui/dist`） | 不直接持久化会话；所有请求按工作区路由至宿主与内核 |
+| **表现层** | `packages/app` + `packages/ui`（`@openzcode/ui`） | `packages/ui` 为三栏 React ADE 工作台（对话流、文件树、Git Diff、终端、预览、Goal/Checkpoint/Sandbox 交互；独立 `package-lock.json` 构建至 `dist/`）；`packages/app` 为薄 Electron 壳（优先加载 `packages/ui/dist/index.html`，`OPENZCODE_LEGACY_UI=1` 或缺失时回退 `renderer/index.html`，IPC 转发含 `terminal/data`、`terminal/exit`、`checkpoint/rewound`） | 仅消费投影快照/增量帧并发送命令，不直接修改持久化存储 |
 
 ### 启动与分发形态
 
@@ -22,15 +23,16 @@
 1. 优先定位仓库产物 `packages/cli/dist/openzcode.cjs`，其次定位 release bundle 根目录 `openzcode.cjs`。
 2. 优先使用 `node` 执行；仅在缺少 `node` 时回退到 `ELECTRON_RUN_AS_NODE=1 electron`。
 3. 桌面 App 主进程同样以 `ELECTRON_RUN_AS_NODE=1` 拉起 `openzcode.cjs app-server --stdio`。
+4. `openzcode --web [options]` 动态探测 `@openzcode/server`、仓库 `packages/server/src/cli.js` 或 release `server/src/cli.js` 并启动独立 HTTP + WebSocket ADE 服务。
 
 ## 2. 数据流图
 
 ```mermaid
 flowchart LR
-    UI["packages/app (Electron 薄壳) / 后续 packages/ui"]
-    SRV["后续 packages/server (Web/远端网关)"]
-    HOST["packages/host (多工作区进程池 + IPlatformService)"]
-    CLI["packages/cli 单内核 (CommandInbox + ProductProjection)"]
+    UI["packages/app (Electron 薄壳) + packages/ui (三栏 React ADE)"]
+    SRV["packages/server (HTTP + WS Web/远端网关)"]
+    HOST["packages/host (进程池 + IPlatformService + TerminalManager)"]
+    CLI["packages/cli 单内核 (CommandInbox + ProductProjection + GoalRunner + Checkpoint + Sandbox)"]
     STORE["~/.openzcode (config.json + db.sqlite + rollout/*.jsonl)"]
     LLM["模型端点 (OpenAI / Anthropic 兼容 SSE)"]
     MCP["MCP Servers (stdio / Streamable HTTP)"]
@@ -40,9 +42,9 @@ flowchart LR
     SRV -->|"CommandEnvelope (web-remote-replayable)"| HOST
     HOST -->|"LF NDJSON over stdio"| CLI
     CLI -->|"Ack / SnapshotFrame / DeltaFrame"| HOST
-    HOST -->|"投影帧转发 (need_resync -> 重新订阅)"| UI
-    HOST -->|"投影帧转发"| SRV
-    HOST -.->|"fs/*, git/*, workspace/pick, app/state"| UI
+    HOST -->|"投影帧/终端/回滚事件转发"| UI
+    HOST -->|"投影帧/终端/回滚事件转发"| SRV
+    HOST -.->|"fs/*, git/*, terminal/*, workspace/pick, app/state"| UI
     CLI <-->|"读写双写"| STORE
     CLI <-->|"HTTPS SSE"| LLM
     CLI <-->|"JSON-RPC"| MCP
@@ -65,12 +67,13 @@ flowchart LR
 | 会话历史、消息、工具记录、token 用量 | `packages/cli` 单内核 | `db.sqlite`（WAL，回退 `db.json`）+ `rollout/<sessId>.jsonl` | 只读投影，禁止直接改库 |
 | 当前运行态（`phase`、`liveText`、`revision`、`logEpoch`、`seq`） | `packages/cli`（`ProductProjection`） | `SnapshotFrame` / `DeltaFrame`（LF NDJSON） | 经 `applyProjectionFrame` 归并 |
 | 运行中排队队列（`queue`、`autoDrain`） | `packages/cli`（`CommandInbox`） | 投影帧同步；变更经 `sendQueuedNow` / `editQueueItem` / `reorderQueueItem` / `deleteQueueItem` / `setAutoDrain` | UI 仅展示并提交命令 |
+| 目标闭环、文件快照与沙箱状态 | `packages/cli`（`GoalRunner` / `FileCheckpoint` / `sandbox.js`） | 本地内容寻址快照、`checkpoint/list`、`checkpoint/rewound`、`sandbox/status` | 经 `v2/command` 与 RPC 查询/回滚 |
 | 阻塞交互（权限审批 / 提问 / Plan） | `packages/cli` 单一交互状态机 | `pendingInteractions` 投影字段 | 统一通过 `resolveInteraction` 消解 |
 | 模型配置、默认 Provider、模式、Effort | `~/.openzcode/config.json`（内核加载与校验） | 权限 `0600` 落盘；密钥脱敏回显 | 经 `switchModelConfig` / `switchMode` / `setEffort` 修改 |
 | 自动化任务、记忆、MCP、Skills、插件、命令、Hooks | `packages/cli` 内置子系统 | SQLite / `~/.openzcode/` / 工作区作用域目录 | 无独立 sidecar 进程 |
 | 工作区标识（`workspaceScope` / `workspaceKey`） | `packages/shared` 规范定义 | 内存与 RPC 参数（`workspaceIdentity` 优先，其次规范化路径） | Host 进程池与 Topic 路由统一使用 |
-| 子进程生命周期与本地平台服务 | `packages/host` | 内存进程表 + `IPlatformService` RPC | UI 通过 Host 查询文件/Git/工作区状态 |
-| 纯界面视图态（滚动位置、面板折叠、输入草稿） | `packages/app` / 后续 `packages/ui` | 渲染层内存 / 本地 UI 偏好 | 不进入内核投影与命令流 |
+| 子进程生命周期、终端会话与本地平台服务 | `packages/host` | 内存进程表、`TerminalManager` + `IPlatformService` RPC | UI / Server 通过 Host 查询文件/Git/终端/工作区状态 |
+| 纯界面视图态（滚动位置、面板折叠、输入草稿） | `packages/app` / `packages/ui` | 渲染层内存 / 本地 UI 偏好 | 不进入内核投影与命令流 |
 
 ## 4. git worktree 协作流程
 
@@ -86,7 +89,7 @@ flowchart LR
 4. **验证与合入**：
    - 各分支本地运行对应校验（单测 / 语法检查 / 引用检查 / 冒烟测试）并单独 commit；
    - 禁止未授权强推或直接切主工作区分支；
-   - 由只读 verifier 核验后，按依赖顺序合入主分支：`packages/shared` → 清理/文档 → `packages/cli` → `packages/host` → `packages/app`（及后续 `packages/server` / `packages/ui`）。
+   - 由只读 verifier 核验后，按依赖顺序合入主分支：`packages/shared` → 清理/文档 → `packages/cli` → `packages/host` → `packages/server` / `packages/ui` / `packages/app`。
 
 ## 5. 安全红线
 
@@ -101,6 +104,6 @@ flowchart LR
 
 - **默认安全档位**：默认不放行高危工具调用（`bash`、文件写/改、标记 `danger: true` 的 MCP 工具、电脑/浏览器敏感操作）。在非交互运行且未显式开启 `full`（兼容 `yolo`）时一律拒绝危险操作；阻塞交互必须通过 `resolveInteraction` 显式授权。
 - **渐进式 OS 沙箱路线**：
-  1. **Phase 1（当前基线）**：单内核进程级 cwd 约束、Hooks 策略拦截（支持 `deny`）、权限双轨审批与命令超时/输出裁剪。
-  2. **Phase 2（跨平台原生沙箱）**：按操作系统在工具子进程边界下沉强制隔离——Linux 采用 Landlock/seccomp 或 bubblewrap，macOS 采用 Seatbelt（`sandbox-exec` 策略档案），Windows 采用受限令牌 / AppContainer / ACL——并将策略档位直接映射到 `plan`（只读）、`ask`（受控审批）、`auto`（工作区可写 + 危险审批）、`full`（显式全放行）。
-  3. **Phase 3（强审计与可回滚）**：配合文件快照/回退（`applyFileRewind` 预留命令）与严格网络出站白名单，确保自动化无人值守任务在受限边界内运行。
+  1. **Phase 1（基线）**：单内核进程级 cwd 约束、Hooks 策略拦截（支持 `deny`）、权限双轨审批与命令超时/输出裁剪。
+  2. **Phase 2（已落地 · 跨平台原生沙箱 + 文件快照回滚）**：`packages/cli/src/sandbox.js` 按操作系统在工具子进程边界下沉强制隔离——Linux 采用 bubblewrap（`bwrap`），macOS 采用 Seatbelt（`sandbox-exec` 策略档案），缺失底层工具或 Windows 环境下安全降级为 `restricted` 并通过 `sandbox/status` 如实上报；策略档位直接映射到 `plan`（只读）、`ask`（受控审批）、`auto`（工作区可写 + 危险审批）、`full`（显式全放行）；配合纯本地内容寻址 `FileCheckpoint`（`checkpoint/list`、`applyFileRewind` 预演/回滚、`checkpoint/rewound` 事件）。
+  3. **Phase 3（强审计与网络白名单）**：进一步增强 Windows 原生受限令牌/AppContainer 与严格网络出站白名单，确保自动化无人值守任务在受限边界内运行。

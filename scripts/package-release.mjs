@@ -7,6 +7,8 @@
 //       ├── bin/openzcode.cmd      Windows launcher (copied from repo bin/)
 //       ├── shared/                @openzcode/shared runtime modules (package.json + src)
 //       ├── host/                  @openzcode/host runtime modules (package.json + src, if present)
+//       ├── server/                @openzcode/server HTTP+WS gateway (package.json + src)
+//       ├── ui/dist/               @openzcode/ui static bundle (when built)
 //       ├── app/                   Electron GUI (run: cd app && npm i && npx electron .)
 //       ├── examples/              user-facing extension examples
 //       ├── marketplace/           official marketplace (offline localPath installs)
@@ -53,10 +55,16 @@ fs.cpSync(path.join(ROOT, "examples"), path.join(stageDir, "examples"), { recurs
 fs.cpSync(path.join(ROOT, "marketplace"), path.join(stageDir, "marketplace"), { recursive: true });
 
 // Runtime workspace packages placed alongside app/ so relative requires
-// (../../shared and ../../host from app/host/, ../../shared from host/src/,
-// and ../../openzcode.cjs from host/src/) match the monorepo layout.
+// (../../shared and ../../host from app/host/ and server/src/, ../../shared from host/src/,
+// ../../ui/dist from server/src/, and ../../openzcode.cjs from host/src/) match the monorepo layout.
 copyRuntimePkg("shared");
 copyRuntimePkg("host");
+copyRuntimePkg("server");
+
+const uiDistSrc = path.join(ROOT, "packages/ui/dist");
+if (fs.existsSync(uiDistSrc) && fs.statSync(uiDistSrc).isDirectory()) {
+  fs.cpSync(uiDistSrc, path.join(stageDir, "ui", "dist"), { recursive: true });
+}
 
 // Electron app source (renderer needs no build step)
 const appFiles = ["main.js", "preload.js", "package.json"];

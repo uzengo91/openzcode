@@ -13,7 +13,7 @@
 > ② 会话连续性双写（SQLite 结构化 + rollout jsonl 原始报文，可重放可审计）；
 > ③ 权限双轨（引擎权限管理 + App 审批事件上行）。
 >
-> **Direction A（2026-12-22）**：已放弃 vendored Rust 内核与 sidecar 胶水，统一收敛为 **TS/Node 单内核 + 三层隔离架构**（`packages/shared` → `packages/cli` → `packages/host` → `packages/app` / 后续 `packages/server` + `packages/ui`）。详见 [docs/architecture.md](docs/architecture.md)。
+> **Direction A（2026-12-22）**：已放弃 vendored Rust 内核与 sidecar 胶水，统一收敛为 **TS/Node 单内核 + 分层隔离架构**（`packages/shared` → `packages/cli` → `packages/host` → `packages/server` / `packages/ui` / `packages/app`）。详见 [docs/architecture.md](docs/architecture.md)。
 
 ## 快速开始
 
@@ -24,7 +24,12 @@ npm install                 # 安装依赖 (electron + esbuild)
 npm run build:cli           # 打包单文件 CLI: packages/cli/dist/openzcode.cjs
 npm start                   # 启动桌面 App
 
-# 配置模型服务 (CLI 方式，或在 App ⚙ 设置里配置)
+# 构建并启动 Web ADE 工作台
+npm --prefix packages/ui ci --no-audit --no-fund
+npm run build:ui
+./bin/openzcode --web --workspace .   # 或 npm run dev:web
+
+# 配置模型服务 (CLI 方式，或在 App/Web ⚙ 设置里配置)
 node packages/cli/dist/openzcode.cjs provider add \
   --name my-llm --base-url https://your.host/v1 \
   --api-key <KEY> --model <MODEL> --protocol openai --set-default
@@ -36,38 +41,45 @@ node packages/cli/dist/openzcode.cjs provider test
 ```bash
 unzip openzcode-v*-bundle.zip && cd openzcode
 ./bin/openzcode --version          # CLI (node 或 electron-as-node)
+./bin/openzcode --web --workspace . # 独立 Web ADE 服务 (内含 server/ + ui/dist/)
 cd app && npm install && npx electron .   # 桌面 App
 ```
 
-## 三种运行形态（同一个 bundle）
+## 运行形态（同一个内核）
 
 | 形态 | 命令 | 说明 |
 |---|---|---|
-| 交互 TUI | `openzcode` | readline 终端会话，`/help` 查看命令 |
+| 交互 TUI | `openzcode` | readline 终端会话，`/help` 查看命令（含 `/goal`） |
 | 单发 | `openzcode -p "任务" --yolo [-C dir]` | 非交互执行并打印结果 |
-| App-Server | `openzcode app-server --stdio` | JSON-RPC 2.0 over stdio，供 App 驱动 |
-| 桌面 App | `npm start` | GUI 前端，每个 workspace 一个引擎进程 |
+| App-Server | `openzcode app-server --stdio` | JSON-RPC 2.0 over stdio，供桌面 App / Server 驱动 |
+| Web / 远端 ADE | `openzcode --web [--workspace dir] [--port N] [--host H]` | `@openzcode/server` HTTP + WebSocket 网关 + `@openzcode/ui` 三栏工作台 |
+| 桌面 App | `npm start` | Electron 薄壳（优先加载 `packages/ui/dist/index.html`，`OPENZCODE_LEGACY_UI=1` 回退旧版） |
 
 ## 进程拓扑（与 ZCode 同构）
 
 ```
-用户 ── GUI ── Electron main (openzcode-app)
-                └── spawn: Electron binary + ELECTRON_RUN_AS_NODE=1
-                      └── openzcode.cjs app-server --stdio  (进程名 openzcode-app-server)
-                            ├── Agent 循环 (系统提示 + 工具 + 流式)
-                            ├── 模型 API (OpenAI / Anthropic 兼容, HTTPS SSE)
-                            └── 存储: SQLite(node:sqlite, WAL) + rollout/*.jsonl
+用户 ── GUI / Web ── Electron main (openzcode-app) 或 @openzcode/server (openzcode --web)
+                       └── @openzcode/host (WorkspaceProcessPool + TerminalManager + IPlatformService)
+                             └── openzcode.cjs app-server --stdio  (进程名 openzcode-app-server)
+                                   ├── Agent 循环 + GoalRunner + FileCheckpoint + sandbox.js
+                                   ├── 模型 API (OpenAI / Anthropic 兼容, HTTPS SSE)
+                                   └── 存储: SQLite(node:sqlite, WAL) + rollout/*.jsonl
 ```
 
-## 功能清单（MVP+）
+## 功能清单（Phase 2）
 
 - **Agent 循环**：系统提示注入（含 AGENTS.md/CLAUDE.md 自动加载）→ 流式请求 → 工具调用 → 结果回填 → 多轮迭代（上限可配）
+- **GoalRunner（自主目标闭环）**：`/goal <text> [--verify ...] [--max-rounds N]` 驱动多轮目标执行与验证检查
+- **FileCheckpoint（本地文件快照与回滚）**：纯本地内容寻址快照（不污染 git），支持 `checkpoint/list`、`applyFileRewind`（含 dry-run 预演）与 `checkpoint/rewound` 事件
+- **OS 原生沙箱（`sandbox.js`）**：Linux `bwrap` / macOS `sandbox-exec` 强制隔离（缺失工具或 Windows 自动降级 `restricted`），通过 `sandbox/status` 查询并按 `plan/ask/auto/full` 映射策略
+- **内置终端（`TerminalManager`）**：`@openzcode/host` 内置终端管理（可选 `node-pty`，默认零原生依赖回退 `child_process.spawn`），支持 `terminal/create|write|resize|kill|list` 与进程组回收
+- **Web 网关与三栏 ADE UI**：`packages/server`（零外部依赖 HTTP + RFC 6455 WebSocket、令牌鉴权、静态防穿越、跨工作区订阅分桶）+ `packages/ui`（三栏 React 工作台：会话流、文件树、Git Diff、终端、预览；保留独立 `package-lock.json`）
 - **内置工具 10 个**：`bash`、`read_file`、`write_file`、`edit_file`(str_replace 语义)、`list_dir`、`glob`、`grep`(优先 ripgrep)、`todo_write`、`web_fetch`、`skill`
-- **权限模型**：ask 模式下危险操作（bash/写/编辑）产生 `permission_request` 事件 → GUI 审批卡（允许/本会话总是允许/拒绝）或 TUI y/n/a；`yolo` 全放行；非交互且无 `--yolo` 时拒绝危险操作
+- **权限模型**：ask 模式下危险操作（bash/写/编辑）产生 `permission_request` 事件 → GUI 审批卡（允许/本会话总是允许/拒绝）或 TUI y/n/a；`full`（兼容 `yolo`）全放行；非交互且无 `--yolo` 时拒绝危险操作
 - **存储双写**：`~/.openzcode/db.sqlite`（session/message/todo/model_usage/tool_usage/permission，WAL）+ `rollout/<sessId>.jsonl`；`node:sqlite` 不可用时自动回退 JSON 存储
 - **模型接入**：Provider 注册表（openai/anthropic 双协议、多 provider、默认切换、连接测试、密钥 0600 落盘 + 脱敏回显）
-- **桌面 App**：会话侧栏（持久化恢复）、流式渲染、工具卡片、权限审批、token 用量、任务清单、设置面板（Provider/MCP/Skills）、工作目录切换（引擎随迁重启）、引擎崩溃自动重启
-- **CLI TUI**：流式输出、工具行、权限确认、slash 命令（/new /sessions /resume /provider /skills /mcp /plugins /commands /reload /quit）
+- **桌面 App**：会话侧栏（持久化恢复）、流式渲染、工具卡片、权限审批、token 用量、任务清单、设置面板（Provider/MCP/Skills）、工作目录切换（keep-warm 进程池复用）、引擎崩溃自动重启
+- **CLI TUI**：流式输出、工具行、权限确认、slash 命令（/new /sessions /resume /provider /skills /mcp /plugins /commands /goal /reload /quit）
 
 ## MCP 服务器（stdio + Streamable HTTP）
 

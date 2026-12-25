@@ -27,7 +27,7 @@ function loadShared() {
   }
 }
 
-const { WorkspaceProcessPool, createPlatformService } = loadHost();
+const { WorkspaceProcessPool, TerminalManager, createPlatformService } = loadHost();
 const {
   UNIFIED_PROTOCOL_VERSION,
   PLATFORM_METHOD_SET,
@@ -43,6 +43,9 @@ const FORWARDED_NOTIFICATIONS = Object.freeze([
   "session/event",
   "mcp/status",
   "automation/status",
+  "checkpoint/rewound",
+  "terminal/data",
+  "terminal/exit",
   "engine/log",
 ]);
 const FORWARDED_NOTIFICATION_SET = new Set(FORWARDED_NOTIFICATIONS);
@@ -50,7 +53,7 @@ const FORWARDED_NOTIFICATION_SET = new Set(FORWARDED_NOTIFICATIONS);
 const DEFAULT_RPC_TIMEOUT_MS = 120_000;
 
 class AgentProcessManager {
-  constructor({ onEvent, onStatus, onProjection, poolOptions } = {}) {
+  constructor({ onEvent, onStatus, onProjection, poolOptions, terminalManager } = {}) {
     this.onEvent = typeof onEvent === "function" ? onEvent : () => {};
     this.onStatus = typeof onStatus === "function" ? onStatus : () => {};
     this.onProjection = typeof onProjection === "function" ? onProjection : null;
@@ -64,6 +67,18 @@ class AgentProcessManager {
     this.platformService = null;
     this._switchSeq = 0;
     this._shutdownPromise = null;
+    this._terminalWorkspaceKeys = new Map();
+
+    this.terminalManager =
+      terminalManager && typeof terminalManager === "object"
+        ? terminalManager
+        : new TerminalManager();
+    this._offTerminalData = this.terminalManager.onData((ev) => {
+      this._handleTerminalEvent("terminal/data", ev);
+    });
+    this._offTerminalExit = this.terminalManager.onExit((ev) => {
+      this._handleTerminalEvent("terminal/exit", ev);
+    });
 
     const opts = poolOptions && typeof poolOptions === "object" ? poolOptions : {};
     const {
@@ -117,6 +132,23 @@ class AgentProcessManager {
     this.onEvent(method, params);
   }
 
+  _handleTerminalEvent(method, ev) {
+    const id = ev && typeof ev.terminalId === "string" ? ev.terminalId : "";
+    let wsKey = id ? this._terminalWorkspaceKeys.get(id) : "";
+    if (!wsKey && id && method === "terminal/data") {
+      const info = typeof this.terminalManager.get === "function" ? this.terminalManager.get(id) : null;
+      if (info && info.workspacePath) {
+        wsKey = computeWorkspaceKey(createLocalScope(info.workspacePath));
+        if (wsKey) this._terminalWorkspaceKeys.set(id, wsKey);
+      }
+    }
+    if (id && method === "terminal/exit") {
+      this._terminalWorkspaceKeys.delete(id);
+    }
+    if (wsKey && this.workspaceKey && wsKey !== this.workspaceKey) return;
+    this.onEvent(method, ev);
+  }
+
   _handlePoolStatus(wsKey, status) {
     if (!this.workspaceKey || wsKey !== this.workspaceKey) return;
     this.ready = status?.state === "ready";
@@ -128,7 +160,10 @@ class AgentProcessManager {
       throw new Error("工作目录尚未就绪");
     }
     if (!this.platformService || this._platformWorkspace !== this.workspace) {
-      this.platformService = createPlatformService({ workspacePath: this.workspace });
+      this.platformService = createPlatformService({
+        workspacePath: this.workspace,
+        terminalManager: this.terminalManager,
+      });
       this._platformWorkspace = this.workspace;
     }
     return this.platformService;
@@ -193,7 +228,10 @@ class AgentProcessManager {
     this.workspace = lease.scope.workspacePath;
     this.workspaceKey = lease.workspaceKey;
     this.ready = Boolean(lease.handle && lease.handle.isReady);
-    this.platformService = createPlatformService({ workspacePath: this.workspace });
+    this.platformService = createPlatformService({
+      workspacePath: this.workspace,
+      terminalManager: this.terminalManager,
+    });
     this._platformWorkspace = this.workspace;
 
     if (prevLease && prevLease !== lease) {
@@ -224,13 +262,23 @@ class AgentProcessManager {
   rpcCall(method, params = {}) {
     const safeParams = params && typeof params === "object" ? params : {};
 
-    if (PLATFORM_METHOD_SET.has(method)) {
+    if (PLATFORM_METHOD_SET.has(method) || method === "terminal/list") {
       try {
+        const wsKey = this.workspaceKey;
         // Always pin platform calls to the active workspace to block workspacePath overrides.
-        return this._getPlatformService().call(method, {
+        const promise = this._getPlatformService().call(method, {
           ...safeParams,
           workspacePath: this.workspace,
         });
+        if (method === "terminal/create") {
+          return promise.then((res) => {
+            if (res && typeof res.terminalId === "string" && wsKey) {
+              this._terminalWorkspaceKeys.set(res.terminalId, wsKey);
+            }
+            return res;
+          });
+        }
+        return promise;
       } catch (err) {
         return Promise.reject(err);
       }
@@ -287,10 +335,19 @@ class AgentProcessManager {
     this.currentLease = null;
 
     // Trigger shutdownAll() first so _shuttingDown is set before lease.release()
-    // and no transient keep-warm timer is scheduled.
-    const promise = this.pool.shutdownAll().finally(() => {
-      this._shutdownPromise = null;
-    });
+    // and no transient keep-warm timer is scheduled; also tear down terminals.
+    const promise = Promise.allSettled([
+      this.pool.shutdownAll(),
+      this.terminalManager.killAll(),
+    ])
+      .then((results) => {
+        const rejected = results.find((r) => r.status === "rejected");
+        if (rejected) throw rejected.reason;
+      })
+      .finally(() => {
+        this._terminalWorkspaceKeys.clear();
+        this._shutdownPromise = null;
+      });
     if (lease) {
       try {
         lease.release();
