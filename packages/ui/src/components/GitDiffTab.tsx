@@ -212,6 +212,16 @@ export const GitDiffTab: React.FC<GitDiffTabProps> = ({ client }) => {
             <div className="mono faint">
               恢复 {rewindPreview.wouldRestore.length} · 删除 {rewindPreview.wouldDelete.length}
             </div>
+            {rewindPreview.wouldRestore.length > 0 && (
+              <div className="mono faint" style={{ fontSize: 10.5 }} title={rewindPreview.wouldRestore.join("\n")}>
+                恢复: {rewindPreview.wouldRestore.join(", ")}
+              </div>
+            )}
+            {rewindPreview.wouldDelete.length > 0 && (
+              <div className="mono" style={{ fontSize: 10.5, color: "var(--red)" }} title={rewindPreview.wouldDelete.join("\n")}>
+                删除: {rewindPreview.wouldDelete.join(", ")}
+              </div>
+            )}
             <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
               <button
                 type="button"

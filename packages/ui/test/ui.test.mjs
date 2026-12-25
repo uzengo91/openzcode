@@ -30,6 +30,7 @@ before(async () => {
     export * from ${JSON.stringify(path.join(pkgRoot, "src/lib/ansi.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/lib/diff.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/lib/commands.ts"))};
+    export * from ${JSON.stringify(path.join(pkgRoot, "src/store/platform.ts"))};
     `,
     "utf8"
   );
@@ -497,5 +498,53 @@ describe("lib/commands.ts (v2 protocol validated)", () => {
     assert.equal(diff.changed, true);
     assert.equal(diff.workspace, "/repo/b");
     assert.equal(diff.key, "/repo/b");
+  });
+});
+
+describe("store/platform.ts", () => {
+  it("clears stale terminal tabs when terminal/list returns empty and updates activeTerminalId", async () => {
+    const store = uiMod.usePlatformStore;
+    store.setState({
+      terminals: [
+        { terminalId: "t1", cwd: "/repo", mode: "pipe", title: "Shell 1", output: "ok", exited: false },
+        { terminalId: "t2", cwd: "/repo", mode: "pipe", title: "Shell 2", output: "", exited: false },
+      ],
+      activeTerminalId: "t1",
+    });
+
+    // When t1 is removed remotely, activeTerminalId switches to remaining t2.
+    await store.getState().refreshTerminals({
+      invoke: async (method) => {
+        assert.equal(method, "terminal/list");
+        return { terminals: [{ terminalId: "t2", cwd: "/repo", mode: "pipe" }] };
+      },
+    });
+    assert.deepEqual(
+      store.getState().terminals.map((t) => t.terminalId),
+      ["t2"]
+    );
+    assert.equal(store.getState().activeTerminalId, "t2");
+
+    // When server returns empty list, stale tabs are cleared.
+    await store.getState().refreshTerminals({
+      invoke: async () => ({ terminals: [] }),
+    });
+    assert.deepEqual(store.getState().terminals, []);
+    assert.equal(store.getState().activeTerminalId, null);
+
+    // When RPC throws (unsupported), existing list is preserved.
+    store.setState({
+      terminals: [
+        { terminalId: "t3", cwd: "/repo", mode: "pipe", title: "Shell 1", output: "", exited: false },
+      ],
+      activeTerminalId: "t3",
+    });
+    await store.getState().refreshTerminals({
+      invoke: async () => {
+        throw new Error("METHOD_NOT_FOUND");
+      },
+    });
+    assert.equal(store.getState().terminals.length, 1);
+    assert.equal(store.getState().activeTerminalId, "t3");
   });
 });

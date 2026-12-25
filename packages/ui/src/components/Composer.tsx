@@ -156,18 +156,12 @@ export const Composer: React.FC<ComposerProps> = ({ client }) => {
       }
       return;
     }
-    if (trimmed.startsWith("/goal ")) {
-      const goalBody = trimmed.slice(6).trim();
-      if (goalBody) {
-        try {
-          await setGoal(client, { text: goalBody, active: true, status: "active", maxRounds: 5 });
-          pushToast("已设置 Goal", "success");
-        } catch (err) {
-          pushToast(`设置 Goal 失败: ${err instanceof Error ? err.message : String(err)}`, "error");
-        }
-        return;
-      }
+    if (trimmed === "/goal") {
+      setGoalDrawerOpen(true);
+      return;
     }
+    // `/goal <text> [--verify ...] [--max-rounds N]` forwards directly to sendText so
+    // GoalRunner parses flags accurately and starts the first turn synchronously.
 
     try {
       await sendText(client, trimmed);

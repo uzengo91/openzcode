@@ -286,7 +286,6 @@ export const usePlatformStore = create<PlatformState>((set, get) => ({
         {}
       );
       const rawList = Array.isArray(res) ? res : Array.isArray(res?.terminals) ? res.terminals : [];
-      if (!rawList.length) return;
       set((s) => {
         const byId = new Map(s.terminals.map((t) => [t.terminalId, t]));
         const next: TerminalInstance[] = [];
@@ -306,9 +305,10 @@ export const usePlatformStore = create<PlatformState>((set, get) => ({
             }
           );
         }
+        const stillExists = next.some((t) => t.terminalId === s.activeTerminalId);
         return {
           terminals: next,
-          activeTerminalId: s.activeTerminalId || next[0]?.terminalId || null,
+          activeTerminalId: stillExists ? s.activeTerminalId : (next[0]?.terminalId ?? null),
         };
       });
     } catch {
