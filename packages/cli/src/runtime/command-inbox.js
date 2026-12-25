@@ -15,6 +15,7 @@ const {
   workspaceKey,
 } = require("../shared-ref");
 const { messagesToProjectionItems } = require("./projection-store");
+const { GoalRunner, isGoalActive } = require("./goal-runner");
 
 const DEFAULT_MAX_SEEN_COMMANDS = 2000;
 const DEFAULT_INTERACTION_TIMEOUT_MS = 600000;
@@ -36,6 +37,8 @@ class CommandInbox {
     loadSessionMeta = null,
     saveSessionMeta = null,
     deleteSessionMeta = null,
+    goalRunner = null,
+    checkpointStore = null,
     maxSeenCommands = DEFAULT_MAX_SEEN_COMMANDS,
     defaultInteractionTimeoutMs = DEFAULT_INTERACTION_TIMEOUT_MS,
   }) {
@@ -50,6 +53,8 @@ class CommandInbox {
     this.loadSessionMeta = loadSessionMeta;
     this.saveSessionMeta = saveSessionMeta;
     this.deleteSessionMeta = deleteSessionMeta;
+    this.goalRunner = goalRunner || new GoalRunner();
+    this.checkpointStore = checkpointStore || null;
     this.maxSeenCommands = maxSeenCommands;
     this.defaultInteractionTimeoutMs = defaultInteractionTimeoutMs;
 
@@ -485,6 +490,34 @@ class CommandInbox {
     return null;
   }
 
+  _extractLastAssistantText(sessionId) {
+    try {
+      const msgs = this.storage.getMessages(sessionId);
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i].role === "assistant") {
+          const text = (msgs[i].parts || [])
+            .filter((part) => part && part.type === "text" && typeof part.text === "string")
+            .map((part) => part.text)
+            .join("");
+          if (text) return text;
+        }
+      }
+    } catch {}
+    return "";
+  }
+
+  _applyGoalUpdate(st, rawGoal, sourceCommandId) {
+    const norm = this.goalRunner.normalizeGoal(rawGoal, st.goal);
+    if (!norm.ok) return norm;
+    st.goal = norm.goal;
+    this._persistMeta(st);
+    this.projectionStore.commitDelta(st.sessionId, [
+      { op: "goal_set", goal: st.goal },
+    ], { sourceCommandId });
+    this.emitEvent(st.sessionId, { type: "goal_updated", goal: st.goal });
+    return norm;
+  }
+
   _startTurn(st, item, { sourceCommandId } = {}) {
     // SYNCHRONOUS reservation BEFORE any await eliminates launchTurn TOCTOU races.
     const abort = new AbortController();
@@ -525,7 +558,7 @@ class CommandInbox {
         if (!session) {
           return { ok: false, aborted: true, error: "会话已删除" };
         }
-        return this.runTurn({
+        const turnResult = await this.runTurn({
           session,
           userText: item.text,
           attachments: item.attachments,
@@ -538,6 +571,74 @@ class CommandInbox {
             st.starting = false;
           },
         });
+
+        // Evaluate active GoalRunner state after a normal turn completion.
+        if (
+          turnResult &&
+          turnResult.ok &&
+          !turnResult.aborted &&
+          !abort.signal.aborted &&
+          !st.stopRequested &&
+          !st.interruptForPriority &&
+          this.states.has(st.sessionId) &&
+          isGoalActive(st.goal)
+        ) {
+          const goalRef = st.goal;
+          const assistantText = typeof turnResult.assistantText === "string"
+            ? turnResult.assistantText
+            : this._extractLastAssistantText(st.sessionId);
+          this.emitEvent(st.sessionId, { type: "goal_verifying", goal: goalRef });
+          const evalRes = await this.goalRunner.evaluateAfterTurn({
+            goal: goalRef,
+            turnResult,
+            assistantText,
+            workspace: st.workspace,
+            mode: effectiveMode,
+            sandboxConfig: cfg,
+            signal: abort.signal,
+          });
+
+          // Guard against concurrent stop/pause/clear/update during verification.
+          if (
+            evalRes.action !== "none" &&
+            !abort.signal.aborted &&
+            !st.stopRequested &&
+            !st.interruptForPriority &&
+            this.states.has(st.sessionId) &&
+            st.goal === goalRef
+          ) {
+            st.goal = evalRes.goal;
+            this._persistMeta(st);
+            this.projectionStore.commitDelta(st.sessionId, [
+              { op: "goal_set", goal: st.goal },
+            ], { sourceCommandId });
+            this.emitEvent(st.sessionId, {
+              type: "goal_updated",
+              goal: st.goal,
+              action: evalRes.action,
+              verification: evalRes.verification,
+            });
+            if (evalRes.action === "continue" && evalRes.nextPrompt) {
+              const contItem = {
+                id: newId("qi"),
+                text: evalRes.nextPrompt,
+                providerId: item.providerId || null,
+                model: item.model || null,
+                mode: item.mode || null,
+                effort: item.effort || null,
+                commandId: newId("goal"),
+                isGoalContinuation: true,
+                createdAt: Date.now(),
+              };
+              st.queue.unshift(contItem);
+              this.projectionStore.commitDelta(st.sessionId, [
+                { op: "queue_set", queue: this._publicQueue(st) },
+              ], { sourceCommandId: contItem.commandId });
+            }
+          }
+        }
+
+        return turnResult;
       })
       .catch((err) => {
         const aborted = err?.name === "AbortError" || abort.signal.aborted;
@@ -684,9 +785,56 @@ class CommandInbox {
           this.projectionStore.commitDelta(session.id, configOps, { sourceCommandId: cmd.commandId });
         }
 
+        let trimmedText = String(p.text ?? "").trim();
+        const goalCmd = this.goalRunner.parseCommand(trimmedText);
+        if (goalCmd) {
+          if (goalCmd.action === "status") {
+            const meta = this._metaFor(session.id);
+            const reason = st.goal
+              ? `当前目标 [${st.goal.status}]: ${st.goal.text} (${st.goal.currentRound}/${st.goal.maxRounds})`
+              : "当前未设置目标";
+            return {
+              ack: this._ack(cmd.commandId, "accepted", {
+                reason,
+                sessionId: session.id,
+                revision: meta.revision,
+                logEpoch: meta.logEpoch,
+              }),
+              data: { goal: st.goal },
+            };
+          }
+          const updated = this._applyGoalUpdate(st, goalCmd.goalPayload, cmd.commandId);
+          if (!updated.ok) {
+            const meta = this._metaFor(session.id);
+            return {
+              ack: this._ack(cmd.commandId, "rejected", {
+                reason: updated.error,
+                sessionId: session.id,
+                revision: meta.revision,
+                logEpoch: meta.logEpoch,
+              }),
+            };
+          }
+          if (goalCmd.action === "pause" || goalCmd.action === "resume" || goalCmd.action === "clear") {
+            const meta = this._metaFor(session.id);
+            return {
+              ack: this._ack(cmd.commandId, "accepted", {
+                reason: goalCmd.action === "clear" ? "goal cleared" : `goal ${goalCmd.action}`,
+                sessionId: session.id,
+                revision: meta.revision,
+                logEpoch: meta.logEpoch,
+              }),
+              data: { goal: st.goal },
+            };
+          }
+          if (goalCmd.action === "set") {
+            trimmedText = goalCmd.goalPayload.text;
+          }
+        }
+
         const item = {
           id: newId("qi"),
-          text: String(p.text ?? "").trim(),
+          text: trimmedText,
           attachments: Array.isArray(p.attachments) ? p.attachments : undefined,
           providerId: p.providerId || null,
           model: p.model || null,
@@ -768,6 +916,11 @@ class CommandInbox {
         st.alwaysAllowed.clear();
         this.states.delete(session.id);
         if (this.deleteSessionMeta) this.deleteSessionMeta(session.id);
+        if (this.checkpointStore && typeof this.checkpointStore.deleteSessionCheckpoints === "function") {
+          try {
+            this.checkpointStore.deleteSessionCheckpoints({ workspace: session.workspace, sessionId: session.id });
+          } catch {}
+        }
         this.storage.deleteSession(session.id);
         this.projectionStore.deleteSession(session.id);
         return {
@@ -1348,11 +1501,18 @@ class CommandInbox {
       }
 
       case COMMAND_TYPES.SET_GOAL: {
-        st.goal = p.goal;
-        this._persistMeta(st);
-        this.projectionStore.commitDelta(session.id, [
-          { op: "goal_set", goal: p.goal },
-        ], { sourceCommandId: cmd.commandId });
+        const updated = this._applyGoalUpdate(st, p.goal, cmd.commandId);
+        if (!updated.ok) {
+          const meta = this._metaFor(session.id);
+          return {
+            ack: this._ack(cmd.commandId, "rejected", {
+              reason: updated.error,
+              sessionId: session.id,
+              revision: meta.revision,
+              logEpoch: meta.logEpoch,
+            }),
+          };
+        }
         const meta = this._metaFor(session.id);
         return {
           ack: this._ack(cmd.commandId, "accepted", {
@@ -1360,18 +1520,65 @@ class CommandInbox {
             revision: meta.revision,
             logEpoch: meta.logEpoch,
           }),
+          data: { goal: st.goal },
         };
       }
 
       case COMMAND_TYPES.APPLY_FILE_REWIND: {
-        const meta = this._metaFor(session.id);
+        const metaBefore = this._metaFor(session.id);
+        if (!this.checkpointStore || typeof this.checkpointStore.applyRewind !== "function") {
+          return {
+            ack: this._ack(cmd.commandId, "rejected", {
+              reason: "applyFileRewind 不可用（checkpoint 存储未配置）",
+              sessionId: session.id,
+              revision: metaBefore.revision,
+              logEpoch: metaBefore.logEpoch,
+            }),
+          };
+        }
+
+        const res = this.checkpointStore.applyRewind({
+          workspace: session.workspace,
+          sessionId: session.id,
+          checkpointId: p.checkpointId,
+          files: p.files,
+          dryRun: Boolean(p.dryRun),
+        });
+        if (!res.ok) {
+          return {
+            ack: this._ack(cmd.commandId, "rejected", {
+              reason: res.error || "回滚失败",
+              sessionId: session.id,
+              revision: metaBefore.revision,
+              logEpoch: metaBefore.logEpoch,
+            }),
+            data: res,
+          };
+        }
+
+        if (!res.dryRun) {
+          // Advance ProductProjection revision/updatedAt without mutating chat history.
+          this.projectionStore.commitDelta(session.id, [
+            { op: "session_meta", title: session.title },
+          ], { sourceCommandId: cmd.commandId });
+        }
+        this.emitEvent(session.id, {
+          type: "checkpoint_rewound",
+          ...res,
+        });
+
+        const summary = res.dryRun
+          ? `dryRun: will restore ${res.wouldRestore.length}, delete ${res.wouldDelete.length}`
+          : `restored ${res.restored.length}, deleted ${res.deleted.length}`;
+        const metaAfter = this._metaFor(session.id);
         return {
-          ack: this._ack(cmd.commandId, "rejected", {
-            reason: "applyFileRewind 暂未启用（预留扩展接口，未修改会话历史）",
+          ack: this._ack(cmd.commandId, "accepted", {
+            reason: summary,
             sessionId: session.id,
-            revision: meta.revision,
-            logEpoch: meta.logEpoch,
+            revision: metaAfter.revision,
+            logEpoch: metaAfter.logEpoch,
           }),
+          data: res,
         };
       }
 

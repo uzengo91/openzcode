@@ -197,6 +197,7 @@ async function runTui() {
   /automations      自动化任务列表 (run|del|on|off <id>)
   /compact          压缩当前会话(旧消息→摘要)
   /fork             fork 当前会话到新会话
+  /goal [目标|pause|resume|clear] 设置或管理当前会话长程目标
   /memory [名|write 名 内容] 查看/读写长期记忆
   /quit             退出`);
         break;
@@ -339,6 +340,31 @@ async function runTui() {
         for (const m of msgs) storage.appendMessage(forked.id, m.role, m.parts);
         session = forked;
         console.log(`${DIM}已 fork 到新会话 ${forked.id} (${msgs.length} 条消息)${RESET}`);
+        break;
+      }
+      case "goal": {
+        const { GoalRunner } = require("../runtime/goal-runner");
+        const runner = new GoalRunner();
+        const parsed = commands.parseGoalCommand(text);
+        if (!parsed || parsed.action === "status") {
+          const g = session._goal || null;
+          console.log(g ? `当前目标 [${g.status}]: ${g.text} (${g.currentRound}/${g.maxRounds})` : "(未设置目标 — /goal <目标> [--verify \"命令\"] [--max-rounds N])");
+          break;
+        }
+        const norm = runner.normalizeGoal(parsed.goalPayload, session._goal || null);
+        if (!norm.ok) {
+          console.log(`${RED}✗ ${norm.error}${RESET}`);
+          break;
+        }
+        session._goal = norm.goal;
+        if (!norm.goal) {
+          console.log(`${DIM}已清除目标${RESET}`);
+        } else if (parsed.action === "set") {
+          console.log(`${GREEN}✓ 已设置目标${RESET}: ${norm.goal.text}${norm.goal.verifyCommand ? ` (verify: ${norm.goal.verifyCommand})` : ""}`);
+          return { sendText: norm.goal.text };
+        } else {
+          console.log(`${DIM}目标状态已更新为 [${norm.goal.status}]: ${norm.goal.text}${RESET}`);
+        }
         break;
       }
       case "memory": {

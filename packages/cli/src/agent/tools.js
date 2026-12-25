@@ -11,6 +11,7 @@ const { execFile } = require("node:child_process");
 const crypto = require("node:crypto");
 const computer = require("../computer");
 const { BrowserManager } = require("../browser");
+const { wrapCommand } = require("../sandbox");
 
 const MAX_OUTPUT_CHARS = 30000;
 
@@ -21,10 +22,10 @@ function truncate(text, label) {
 }
 
 function resolveInWorkspace(workspace, p) {
-  const abs = path.isAbsolute(p) ? path.normalize(p) : path.resolve(workspace, p);
-  const inside =
-    abs === workspace ||
-    abs.startsWith(workspace.endsWith(path.sep) ? workspace : workspace + path.sep);
+  const base = path.resolve(workspace);
+  const abs = path.isAbsolute(p) ? path.resolve(p) : path.resolve(base, p);
+  const rel = path.relative(base, abs);
+  const inside = rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
   return { abs, inside };
 }
 
@@ -38,7 +39,12 @@ function runBash(input, ctx) {
   if (!cmd.trim()) return Promise.resolve(errResult("command 不能为空"));
   const timeoutSec = Math.min(Math.max(Number(input.timeout_sec) || 60, 1), 600);
   const cwd = ctx.workspace;
-  const isWin = process.platform === "win32";
+  const wrapped = wrapCommand({
+    command: cmd,
+    workspace: cwd,
+    mode: ctx.config?.permissionMode || "ask",
+    config: ctx.config || {},
+  });
   const opts = {
     cwd,
     timeout: timeoutSec * 1000,
@@ -49,15 +55,14 @@ function runBash(input, ctx) {
       ...process.env,
       OPENZCODE_SESSION_ID: ctx.sessionId || "",
       OPENZCODE_WORKSPACE: cwd,
+      OPENZCODE_SANDBOX_BACKEND: wrapped.backend,
       TERM: "dumb",
       NO_COLOR: "1",
     },
   };
 
   return new Promise((resolve) => {
-    const child = isWin
-      ? execFile("cmd.exe", ["/d", "/s", "/c", cmd], opts, onDone)
-      : execFile("/bin/bash", ["-c", cmd], opts, onDone);
+    const child = execFile(wrapped.file, wrapped.args, opts, onDone);
     void child;
 
     function onDone(err, stdout, stderr) {

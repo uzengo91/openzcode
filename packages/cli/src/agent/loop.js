@@ -285,7 +285,20 @@ async function runAgentTurn({
     totalTokens: 0,
   };
   let iterations = 0;
+  let assistantText = "";
   const turnStartedAt = Date.now();
+  const turnId = config.turnId || `turn_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  let checkpointRecorder = null;
+  if (extensions.checkpointStore && typeof extensions.checkpointStore.createTurnRecorder === "function") {
+    try {
+      checkpointRecorder = extensions.checkpointStore.createTurnRecorder({
+        sessionId,
+        workspace,
+        turnId,
+        label: truncateForEvent(userText, 80),
+      });
+    } catch {}
+  }
 
   try {
     for (let iter = 0; iter < maxIterations; iter++) {
@@ -404,7 +417,10 @@ async function runAgentTurn({
           if (tb && typeof tb === "object") parts.push(tb);
         }
       }
-      if (response.text) parts.push({ type: "text", text: response.text });
+      if (response.text) {
+        assistantText = response.text;
+        parts.push({ type: "text", text: response.text });
+      }
       for (const tc of response.toolCalls) parts.push({ type: "tool_use", id: tc.id, name: tc.name, input: tc.input });
       if (!parts.length) parts.push({ type: "text", text: "(空响应)" });
       const assistantMsg = storage.appendMessage(sessionId, "assistant", parts);
@@ -508,6 +524,17 @@ async function runAgentTurn({
             });
           } else {
             const t0 = Date.now();
+            if (checkpointRecorder) {
+              try {
+                if (tc.name === "write_file" || tc.name === "edit_file") {
+                  if (tc.input && typeof tc.input.path === "string" && tc.input.path.trim()) {
+                    checkpointRecorder.capturePreEdit(tc.input.path);
+                  }
+                } else if (tc.name === "bash") {
+                  await checkpointRecorder.captureGitTrackedChanges();
+                }
+              } catch {}
+            }
             try {
               const pm = extensions.planMode
                 ? extensions.planMode.forSession(sessionId, { signal, emit })
@@ -516,7 +543,7 @@ async function runAgentTurn({
                 workspace,
                 sessionId,
                 storage,
-                config: { ...config, permissionMode: mode, effort },
+                config: { ...config, permissionMode: mode, effort, turnId },
                 emit,
                 signal,
                 skills: extensions.skills,
@@ -553,12 +580,30 @@ async function runAgentTurn({
       }
     }
 
+    if (checkpointRecorder) {
+      try {
+        const cp = checkpointRecorder.commit();
+        if (cp) emit({ type: "checkpoint_created", checkpoint: cp });
+      } catch {}
+    }
     emit({ type: "turn_done", ok: true, iterations, usage: totalUsage, ms: Date.now() - turnStartedAt });
-    return { ok: true, iterations, usage: totalUsage };
+    return { ok: true, iterations, usage: totalUsage, assistantText, turnId };
   } catch (err) {
+    if (checkpointRecorder) {
+      try {
+        const cp = checkpointRecorder.commit();
+        if (cp) emit({ type: "checkpoint_created", checkpoint: cp });
+      } catch {}
+    }
     const aborted = err?.name === "AbortError" || signal?.aborted;
     emit({ type: "turn_done", ok: false, aborted, error: aborted ? "已停止" : (err.message || String(err)) });
-    return { ok: false, aborted, error: aborted ? "已停止" : (err.message || String(err)) };
+    return { ok: false, aborted, error: aborted ? "已停止" : (err.message || String(err)), assistantText, turnId };
+  } finally {
+    if (checkpointRecorder && !checkpointRecorder.committed) {
+      try {
+        checkpointRecorder.commit();
+      } catch {}
+    }
   }
 }
 
