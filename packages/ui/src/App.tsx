@@ -1,0 +1,262 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createOpenZCodeClient, type OpenZCodeClient } from "./transport/client";
+import { resolveWorkspaceSwitch } from "./lib/commands";
+import { TOPICS } from "./lib/shared";
+import { usePlatformStore } from "./store/platform";
+import { useSessionStore } from "./store/session";
+import { useWorkbenchStore } from "./store/workbench";
+import { TopBar } from "./components/TopBar";
+import { Sidebar } from "./components/Sidebar";
+import { ConversationPane } from "./components/ConversationPane";
+import { Composer } from "./components/Composer";
+import { SidePane } from "./components/SidePane";
+import { Modals } from "./components/Modals";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+
+export interface AppProps {
+  client?: OpenZCodeClient;
+}
+
+export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
+  const client = useMemo(
+    () => injectedClient ?? createOpenZCodeClient(),
+    [injectedClient]
+  );
+
+  const sidebarWidth = useWorkbenchStore((s) => s.sidebarWidth);
+  const sidePaneWidth = useWorkbenchStore((s) => s.sidePaneWidth);
+  const sidePaneOpen = useWorkbenchStore((s) => s.sidePaneOpen);
+  const theme = useWorkbenchStore((s) => s.theme);
+  const setSidebarWidth = useWorkbenchStore((s) => s.setSidebarWidth);
+  const setSidePaneWidth = useWorkbenchStore((s) => s.setSidePaneWidth);
+  const pushToast = useWorkbenchStore((s) => s.pushToast);
+
+  const [dragTarget, setDragTarget] = useState<"left" | "right" | null>(null);
+  const dragStartRef = useRef<{ x: number; startWidth: number }>({ x: 0, startWidth: 0 });
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    const cleanups: Array<() => void> = [];
+
+    cleanups.push(
+      client.on("projection", ({ topic, snapshot }) => {
+        if (topic.startsWith("conversation:")) {
+          const sessionId = topic.slice("conversation:".length);
+          useSessionStore.getState().upsertSnapshot(sessionId, snapshot);
+        }
+      })
+    );
+
+    cleanups.push(
+      client.on("engine/status", (status) => {
+        useSessionStore.getState().setEngineStatus(status);
+        if (status.state === "ready") {
+          void useSessionStore.getState().refreshConfig(client).catch(() => {});
+          void useSessionStore.getState().refreshSessions(client).catch(() => {});
+          void useSessionStore.getState().refreshSlashCommands(client);
+          void usePlatformStore.getState().refreshSandboxStatus(client);
+        }
+      })
+    );
+
+    cleanups.push(
+      client.on("session/event", ({ sessionId, event }) => {
+        if (!event || typeof event !== "object") return;
+        const type = String(event.type || "");
+        const currentId = useSessionStore.getState().currentSessionId;
+        if (type === "turn_started") {
+          useSessionStore.getState().setSessionRunning(sessionId, true);
+        } else if (type === "turn_done") {
+          useSessionStore.getState().setSessionRunning(sessionId, false);
+          void useSessionStore.getState().refreshSessions(client).catch(() => {});
+          if (sessionId === currentId) {
+            if (event.aborted) {
+              pushToast("已停止当前任务", "info");
+            } else if (!event.ok && event.error) {
+              pushToast(`任务出错: ${String(event.error)}`, "error");
+            }
+            void usePlatformStore.getState().refreshCheckpoints(client, sessionId);
+            void usePlatformStore.getState().refreshGit(client);
+          }
+        } else if (type === "skill_loaded" && event.name) {
+          pushToast(`已加载技能 ${String(event.name)}`, "info");
+        }
+      })
+    );
+
+    cleanups.push(
+      client.on("terminal/data", ({ terminalId, data }) => {
+        if (terminalId && typeof data === "string") {
+          usePlatformStore.getState().appendTerminalData(terminalId, data);
+        }
+      })
+    );
+
+    cleanups.push(
+      client.on("terminal/exit", ({ terminalId, code, signal }) => {
+        if (terminalId) {
+          usePlatformStore.getState().markTerminalExited(terminalId, code ?? null, signal ?? null);
+        }
+      })
+    );
+
+    cleanups.push(
+      client.on("connection", ({ connected, attempt, error }) => {
+        if (!connected && attempt > 0 && error) {
+          useSessionStore.getState().setEngineStatus({
+            state: "restarting",
+            message: `连接断开，第 ${attempt} 次重连中…`,
+          });
+        }
+      })
+    );
+
+    client.connect();
+
+    // Bootstrap workspace, config, sandbox status, sessions, and resume latest conversation.
+    const bootstrap = async () => {
+      try {
+        const info = await client.getInfo();
+        const ws = typeof info.workspace === "string" ? info.workspace : "";
+        if (ws) useSessionStore.getState().setWorkspace(ws);
+        if (client.mode === "electron") {
+          useSessionStore.getState().setEngineStatus({
+            state: info.engineReady ? "ready" : "starting",
+          });
+        } else {
+          useSessionStore.getState().setEngineStatus({ state: "ready" });
+        }
+      } catch (err) {
+        useSessionStore.getState().setEngineStatus({
+          state: "error",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      await Promise.all([
+        useSessionStore.getState().refreshConfig(client).catch(() => {}),
+        useSessionStore.getState().refreshSessions(client).catch(() => {}),
+        useSessionStore.getState().refreshSlashCommands(client),
+        usePlatformStore.getState().refreshSandboxStatus(client),
+        usePlatformStore.getState().loadDir(client, "."),
+      ]);
+
+      const sessions = useSessionStore.getState().sessions;
+      if (sessions.length > 0 && !useSessionStore.getState().currentSessionId) {
+        await useSessionStore.getState().openSession(client, sessions[0].id).catch(() => {});
+      }
+    };
+
+    void bootstrap();
+
+    return () => {
+      for (const fn of cleanups) fn();
+      if (!injectedClient) client.disconnect();
+    };
+  }, [client, injectedClient, pushToast]);
+
+  // Global mouse handlers for resizable three-column splitters
+  useEffect(() => {
+    if (!dragTarget) return;
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - dragStartRef.current.x;
+      if (dragTarget === "left") {
+        setSidebarWidth(dragStartRef.current.startWidth + dx);
+      } else {
+        setSidePaneWidth(dragStartRef.current.startWidth - dx);
+      }
+    };
+    const onUp = () => setDragTarget(null);
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+  }, [dragTarget, setSidebarWidth, setSidePaneWidth]);
+
+  const handlePickWorkspace = useCallback(async () => {
+    try {
+      const res = await client.invoke<{ picked?: string }>("workspace/pick", {});
+      if (!res?.picked) return;
+      const currentWs = useSessionStore.getState().workspace;
+      const next = resolveWorkspaceSwitch(currentWs, res.picked);
+      if (!next.changed) return;
+
+      const prevTopic = useSessionStore.getState().subscribedTopic;
+      if (prevTopic) await client.unsubscribeTopic(prevTopic);
+
+      useSessionStore.getState().setWorkspace(next.workspace);
+      useSessionStore.getState().setCurrentSessionId(null);
+      useSessionStore.getState().setSubscribedTopic(null);
+      useSessionStore.getState().clearSnapshots();
+      usePlatformStore.getState().resetWorkspaceCaches();
+      useWorkbenchStore.getState().setActiveFilePath(null);
+
+      await Promise.all([
+        useSessionStore.getState().refreshSessions(client).catch(() => {}),
+        useSessionStore.getState().refreshSlashCommands(client),
+        usePlatformStore.getState().loadDir(client, "."),
+        usePlatformStore.getState().refreshGit(client),
+      ]);
+      const sessions = useSessionStore.getState().sessions;
+      if (sessions.length > 0) {
+        client.clearSnapshot(TOPICS.conversationTopic(sessions[0].id));
+        await useSessionStore.getState().openSession(client, sessions[0].id).catch(() => {});
+      }
+      pushToast(`已切换工作区: ${next.workspace}`, "info");
+    } catch {
+      pushToast("Web 模式由服务端 --workspace 指定工作区", "info");
+    }
+  }, [client, pushToast]);
+
+  return (
+    <ErrorBoundary>
+      <div className="ade-shell">
+        <TopBar client={client} onPickWorkspace={() => void handlePickWorkspace()} />
+        <div className="ade-body">
+          <Sidebar client={client} width={sidebarWidth} />
+          <div
+            className={`pane-resizer ${dragTarget === "left" ? "dragging" : ""}`}
+            onMouseDown={(e) => {
+              dragStartRef.current = { x: e.clientX, startWidth: sidebarWidth };
+              setDragTarget("left");
+            }}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整左侧边栏宽度"
+          />
+
+          <main className="ade-center">
+            <ConversationPane client={client} />
+            <Composer client={client} />
+          </main>
+
+          {sidePaneOpen && (
+            <>
+              <div
+                className={`pane-resizer ${dragTarget === "right" ? "dragging" : ""}`}
+                onMouseDown={(e) => {
+                  dragStartRef.current = { x: e.clientX, startWidth: sidePaneWidth };
+                  setDragTarget("right");
+                }}
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="调整右侧工作台宽度"
+              />
+              <SidePane client={client} width={sidePaneWidth} />
+            </>
+          )}
+        </div>
+        <Modals client={client} />
+      </div>
+    </ErrorBoundary>
+  );
+};
