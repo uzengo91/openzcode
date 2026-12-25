@@ -154,6 +154,7 @@ function connectRawWs(wsUrl, { headers = {} } = {}) {
 
     req.on("upgrade", (res, socket, head) => {
       const expectedAccept = computeAcceptKey(key);
+      assert.equal(computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
       assert.equal(
         expectedAccept,
         crypto.createHash("sha1").update(key + WS_GUID).digest("base64")
@@ -893,6 +894,7 @@ test("ws multi-workspace: pushes delivered across workspaces, disconnect unsubsc
     host: "127.0.0.1",
     port: 0,
     workspace: ws1,
+    allowedWorkspaces: [ws1, ws2],
     cliPath: REPO_CLI_ENTRY,
     execPath: process.execPath,
     useElectronAsNode: false,
@@ -1042,3 +1044,347 @@ test("ws multi-workspace: pushes delivered across workspaces, disconnect unsubsc
     cleanupDir(root);
   }
 });
+
+// ---------------------------------------------------------------------------
+// 7. Default allowedWorkspaces hardening & allowRemote / remote/* RPC lifecycle
+// ---------------------------------------------------------------------------
+
+test("security: default allowedWorkspaces blocks outside/symlink dirs with 403/-32003, whitelist & wildcard allow", async () => {
+  const root = makeTempDir();
+  try {
+    const wsDefault = path.join(root, "default-ws");
+    const wsSub = path.join(wsDefault, "subproj");
+    const wsAllowed = path.join(root, "allowed-ws");
+    const wsOutside = path.join(root, "outside-ws");
+    fs.mkdirSync(wsSub, { recursive: true });
+    fs.mkdirSync(wsAllowed, { recursive: true });
+    fs.mkdirSync(wsOutside, { recursive: true });
+    fs.writeFileSync(path.join(wsSub, "ok.txt"), "inside-sub\n");
+    fs.writeFileSync(path.join(wsOutside, "secret.txt"), "outside-secret\n");
+    fs.symlinkSync(wsOutside, path.join(wsDefault, "link-out"));
+
+    // Token auth with NO explicit allowedWorkspaces -> converges to [defaultWorkspace]
+    const srvDefault = createOpenZCodeServer({
+      host: "127.0.0.1",
+      port: 0,
+      workspace: wsDefault,
+      token: "tok-sec-1",
+      staticDir: null,
+      ptyModule: null,
+    });
+    try {
+      const info = await srvDefault.start();
+      const authHeaders = { Authorization: `Bearer ${info.token}` };
+
+      // Subdirectory inside default workspace is allowed
+      const subOk = await postJson(
+        `${info.url}/api/rpc`,
+        { workspace: wsSub, method: PLATFORM_METHODS.FS_READ, params: { path: "ok.txt" } },
+        authHeaders
+      );
+      assert.equal(subOk.status, 200);
+      assert.equal(subOk.json.ok, true);
+      assert.equal(subOk.json.result.content, "inside-sub\n");
+
+      // Outside directory rejected with HTTP 403 + rpcCode -32003
+      const outRes = await postJson(
+        `${info.url}/api/rpc`,
+        { workspace: wsOutside, method: PLATFORM_METHODS.FS_LIST },
+        authHeaders
+      );
+      assert.equal(outRes.status, 403);
+      assert.equal(outRes.json.ok, false);
+      assert.equal(outRes.json.error.code, "WORKSPACE_FORBIDDEN");
+      assert.equal(outRes.json.error.rpcCode, -32003);
+
+      // Symlink escaping default workspace rejected with 403
+      const symRes = await postJson(
+        `${info.url}/api/rpc`,
+        { workspace: path.join(wsDefault, "link-out"), method: PLATFORM_METHODS.FS_LIST },
+        authHeaders
+      );
+      assert.equal(symRes.status, 403);
+      assert.equal(symRes.json.error.code, "WORKSPACE_FORBIDDEN");
+
+      // WS upgrade targeting outside workspace rejected with 403
+      const badWs = await connectRawWs(
+        `${info.wsUrl}?token=${encodeURIComponent(info.token)}&workspace=${encodeURIComponent(wsOutside)}`
+      );
+      assert.equal(badWs.upgraded, false);
+      assert.equal(badWs.statusCode, 403);
+
+      // WS RPC targeting outside workspace returns JSON-RPC -32003
+      const ws = await connectRawWs(`${info.wsUrl}?token=${encodeURIComponent(info.token)}`);
+      try {
+        await assert.rejects(
+          ws.rpc(PLATFORM_METHODS.FS_LIST, {}, { workspace: wsOutside }),
+          (err) => err.code === -32003 && err.data && err.data.code === "WORKSPACE_FORBIDDEN"
+        );
+      } finally {
+        await ws.close(1000, "done");
+        ws.socket.destroy();
+      }
+    } finally {
+      await srvDefault.stop();
+    }
+
+    // Explicit allowedWorkspaces: [wsDefault, wsAllowed] permits wsAllowed and blocks wsOutside
+    const srvList = createOpenZCodeServer({
+      host: "127.0.0.1",
+      port: 0,
+      workspace: wsDefault,
+      allowedWorkspaces: [wsDefault, wsAllowed],
+      staticDir: null,
+      ptyModule: null,
+    });
+    try {
+      const info = await srvList.start();
+      const allowRes = await postJson(`${info.url}/api/rpc`, {
+        workspace: wsAllowed,
+        method: PLATFORM_METHODS.APP_STATE,
+      });
+      assert.equal(allowRes.status, 200);
+      assert.equal(allowRes.json.ok, true);
+
+      const denyRes = await postJson(`${info.url}/api/rpc`, {
+        workspace: wsOutside,
+        method: PLATFORM_METHODS.APP_STATE,
+      });
+      assert.equal(denyRes.status, 403);
+      assert.equal(denyRes.json.error.rpcCode, -32003);
+    } finally {
+      await srvList.stop();
+    }
+
+    // Wildcard allowedWorkspaces: "*" permits any local workspace (while still disabling remote)
+    const srvWild = createOpenZCodeServer({
+      host: "127.0.0.1",
+      port: 0,
+      workspace: wsDefault,
+      allowedWorkspaces: "*",
+      staticDir: null,
+      ptyModule: null,
+    });
+    try {
+      const info = await srvWild.start();
+      const okRes = await postJson(`${info.url}/api/rpc`, {
+        workspace: wsOutside,
+        method: PLATFORM_METHODS.FS_READ,
+        params: { path: "secret.txt" },
+      });
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.json.ok, true);
+      assert.equal(okRes.json.result.content, "outside-secret\n");
+    } finally {
+      await srvWild.stop();
+    }
+  } finally {
+    cleanupDir(root);
+  }
+});
+
+test("remote RPC: allowRemote false blocks remote/connect; allowRemote true supports connect -> list -> v2/command -> fs/read -> disconnect", async () => {
+  const root = makeTempDir();
+  try {
+    const localWs = path.join(root, "local-ws");
+    const remoteWs = path.join(root, "remote-ws");
+    fs.mkdirSync(localWs, { recursive: true });
+    fs.mkdirSync(remoteWs, { recursive: true });
+    fs.writeFileSync(path.join(remoteWs, "hello-remote.txt"), "remote content ok\n");
+
+    const mockCli = path.join(root, "mock-openzcode");
+    fs.writeFileSync(
+      mockCli,
+      `#!/usr/bin/env node
+"use strict";
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  while (true) {
+    const nl = buf.indexOf("\\n");
+    if (nl === -1) break;
+    const line = buf.slice(0, nl).replace(/\\r$/, "");
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2.0", workspaceKey: msg.params.workspaceKey } });
+    } else if (msg.method === "v2/command") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { type: "ack", commandId: msg.params.commandId, status: "accepted" } });
+    } else {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Unknown: " + msg.method } });
+    }
+  }
+});
+`,
+      { mode: 0o755 }
+    );
+
+    const mockSsh = path.join(root, "mock-ssh");
+    fs.writeFileSync(
+      mockSsh,
+      `#!/usr/bin/env node
+"use strict";
+const { spawn } = require("node:child_process");
+const args = process.argv.slice(2);
+const ddIdx = args.indexOf("--");
+const remoteCmd = args[ddIdx + 2];
+const child = spawn("/bin/sh", ["-c", remoteCmd], { stdio: "inherit" });
+process.on("SIGTERM", () => { try { child.kill("SIGTERM"); } catch {} });
+child.on("exit", (code, signal) => {
+  if (signal) process.kill(process.pid, signal);
+  process.exit(code === null ? 1 : code);
+});
+`,
+      { mode: 0o755 }
+    );
+
+    const sshUri = `ssh://alice@devbox${remoteWs}`;
+
+    // Default allowRemote: false blocks remote/connect and direct ssh:// workspace access
+    const srvDisabled = createOpenZCodeServer({
+      host: "127.0.0.1",
+      port: 0,
+      workspace: localWs,
+      staticDir: null,
+      ptyModule: null,
+      sshBin: mockSsh,
+    });
+    try {
+      const info = await srvDisabled.start();
+      const listDisabled = await postJson(`${info.url}/api/rpc`, { method: "remote/list" });
+      assert.equal(listDisabled.status, 200);
+      assert.deepEqual(listDisabled.json.result, { enabled: false, workspaces: [] });
+
+      const connDisabled = await postJson(`${info.url}/api/rpc`, {
+        method: "remote/connect",
+        params: { uri: sshUri, remoteCli: mockCli },
+      });
+      assert.equal(connDisabled.status, 403);
+      assert.equal(connDisabled.json.error.code, "REMOTE_DISABLED");
+      assert.equal(connDisabled.json.error.rpcCode, -32003);
+
+      const directDisabled = await postJson(`${info.url}/api/rpc`, {
+        workspace: sshUri,
+        method: PLATFORM_METHODS.FS_LIST,
+      });
+      assert.equal(directDisabled.status, 403);
+      assert.equal(directDisabled.json.error.code, "REMOTE_DISABLED");
+    } finally {
+      await srvDisabled.stop();
+    }
+
+    // allowRemote: true with mock ssh runs full connect -> list -> v2/command -> fs/read -> disconnect lifecycle
+    const srvEnabled = createOpenZCodeServer({
+      host: "127.0.0.1",
+      port: 0,
+      workspace: localWs,
+      allowRemote: true,
+      staticDir: null,
+      ptyModule: null,
+      sshBin: mockSsh,
+    });
+    let ws = null;
+    try {
+      const info = await srvEnabled.start();
+      ws = await connectRawWs(info.wsUrl);
+      assert.equal(ws.upgraded, true);
+
+      const conn = await ws.rpc("remote/connect", { uri: sshUri, remoteCli: mockCli });
+      assert.equal(conn.kind, "ssh");
+      assert.equal(conn.workspaceKey, sshUri);
+      assert.equal(conn.workspaceIdentity, sshUri);
+      assert.equal(conn.workspacePath, remoteWs);
+      assert.equal(conn.ready, true);
+
+      const listed = await ws.rpc("remote/list");
+      assert.equal(listed.enabled, true);
+      assert.equal(listed.workspaces.length, 1);
+      assert.equal(listed.workspaces[0].workspaceKey, sshUri);
+      assert.equal(listed.workspaces[0].ready, true);
+
+      const ack = await ws.rpc(
+        "v2/command",
+        {
+          protocolVersion: "2.0",
+          commandId: "cmd_remote_srv_1",
+          clientId: "ws-remote-client",
+          sessionId: "s1",
+          type: "sendText",
+          payload: { text: "hi" },
+        },
+        { workspaceKey: sshUri }
+      );
+      assert.equal(ack.status, "accepted");
+
+      const readRes = await ws.rpc(
+        PLATFORM_METHODS.FS_READ,
+        { path: "hello-remote.txt" },
+        { workspaceKey: sshUri }
+      );
+      assert.equal(readRes.content, "remote content ok\n");
+
+      const disconn = await ws.rpc("remote/disconnect", { workspaceKey: sshUri });
+      assert.deepEqual(disconn, { ok: true, disconnected: true, workspaceKey: sshUri });
+      assert.equal(srvEnabled.pool.has(sshUri), false);
+
+      const listedAfter = await ws.rpc("remote/list");
+      assert.equal(listedAfter.workspaces.length, 0);
+
+      // Cannot disconnect local workspace via remote/disconnect
+      await assert.rejects(
+        ws.rpc("remote/disconnect", { workspaceKey: localWs }),
+        (err) => err.code === -32602
+      );
+    } finally {
+      if (ws) ws.socket.destroy();
+      await srvEnabled.stop();
+    }
+  } finally {
+    cleanupDir(root);
+  }
+});
+
+test("websocket: native globalThis.WebSocket passes RFC 6455 Sec-WebSocket-Accept handshake", async () => {
+  if (typeof globalThis.WebSocket !== "function") return;
+  const root = makeTempDir();
+  const server = createOpenZCodeServer({
+    host: "127.0.0.1",
+    port: 0,
+    workspace: root,
+    staticDir: null,
+    ptyModule: null,
+  });
+  try {
+    const info = await server.start();
+    const result = await new Promise((resolve, reject) => {
+      const ws = new globalThis.WebSocket(info.wsUrl);
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error("Native WebSocket timed out"));
+      }, 3000);
+      ws.addEventListener("open", () => {
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: PLATFORM_METHODS.APP_STATE }));
+      });
+      ws.addEventListener("message", (ev) => {
+        clearTimeout(timer);
+        const msg = JSON.parse(String(ev.data));
+        ws.close();
+        resolve(msg);
+      });
+      ws.addEventListener("error", (err) => {
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error("Native WebSocket handshake error"));
+      });
+    });
+    assert.equal(result.id, 1);
+    assert.equal(result.result.mode, "web");
+  } finally {
+    await server.stop();
+    cleanupDir(root);
+  }
+});
+
+

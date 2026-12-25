@@ -219,16 +219,28 @@ export const DEFAULT_KEEP_WARM_MS: number;
 export interface PoolFactoryContext {
   workspaceKey: string;
   scope?: WorkspaceScope;
+  remoteCli?: string;
 }
 
 export interface WorkspaceProcessPoolOptions {
   keepWarmMs?: number;
-  handleOptions?: Omit<RuntimeHandleOptions, "workspacePath" | "scope">;
+  handleOptions?: Omit<RuntimeHandleOptions, "workspacePath" | "scope"> & {
+    remoteCli?: string;
+    sshBin?: string;
+    wslBin?: string;
+    dockerBin?: string;
+    extraArgs?: readonly string[];
+    spawnImpl?: SpawnFunction;
+  };
   sessionLayerOptions?: Omit<SessionDataLayerOptions, "handle">;
   createHandle?: (scope: WorkspaceScope, ctx: PoolFactoryContext) => RuntimeHandle;
   createSessionLayer?: (handle: RuntimeHandle, ctx: PoolFactoryContext) => SessionDataLayer;
   onEvent?: (workspaceKey: string, method: string, params: unknown) => void;
   onStatus?: (workspaceKey: string, status: RuntimeStatusEvent) => void;
+}
+
+export interface WorkspaceAcquireOptions {
+  remoteCli?: string;
 }
 
 export interface WorkspaceLease {
@@ -261,7 +273,7 @@ export interface WorkspaceSummary {
 export class WorkspaceProcessPool {
   readonly keepWarmMs: number;
   constructor(options?: WorkspaceProcessPoolOptions);
-  acquire(scope: string | WorkspaceScope): Promise<WorkspaceLease>;
+  acquire(scope: string | WorkspaceScope, opts?: WorkspaceAcquireOptions): Promise<WorkspaceLease>;
   has(scope: string | WorkspaceScope): boolean;
   get(scope: string | WorkspaceScope): WorkspaceEntryInfo | undefined;
   listWorkspaces(): WorkspaceSummary[];
@@ -479,3 +491,98 @@ export class TerminalManager {
 }
 
 export function tryLoadNodePty(): { spawn: (...args: unknown[]) => unknown } | null;
+
+// remote/remote-scope.js
+export type RemoteScopeKind = "local" | "ssh" | "wsl" | "docker";
+
+export interface SshRemoteInfo {
+  user: string | null;
+  host: string;
+  port: number | null;
+}
+
+export interface WslRemoteInfo {
+  distro: string;
+}
+
+export interface DockerRemoteInfo {
+  container: string;
+}
+
+export interface RemoteScope extends WorkspaceScope {
+  kind: RemoteScopeKind;
+  workspacePath: string;
+  workspaceIdentity: string;
+  remote: SshRemoteInfo | WslRemoteInfo | DockerRemoteInfo | null;
+}
+
+export interface RemoteSpawnSpec {
+  cmd: string;
+  args: string[];
+}
+
+export interface BuildRemoteSpawnSpecOptions {
+  remoteCli?: string;
+  sshBin?: string;
+  wslBin?: string;
+  dockerBin?: string;
+  extraArgs?: readonly string[];
+}
+
+export function parseWorkspaceScope(input: string | WorkspaceScope): RemoteScope;
+export function formatWorkspaceScope(scope: string | WorkspaceScope): string;
+export function quotePosixArg(value: string): string;
+export function buildRemoteSpawnSpec(
+  scope: string | WorkspaceScope,
+  options?: BuildRemoteSpawnSpecOptions
+): RemoteSpawnSpec;
+
+// remote/remote-handle.js
+export interface RemoteRuntimeHandleOptions extends RuntimeHandleOptions {
+  remoteCli?: string;
+  sshBin?: string;
+  wslBin?: string;
+  dockerBin?: string;
+  extraArgs?: readonly string[];
+  spawnImpl?: SpawnFunction;
+}
+
+export class RemoteRuntimeHandle extends RuntimeHandle {
+  readonly scope: RemoteScope;
+  constructor(options: RemoteRuntimeHandleOptions);
+}
+
+// remote/remote-platform.js
+export type ExecFileLike = (
+  file: string,
+  args: readonly string[],
+  options: Record<string, unknown>,
+  callback?: (err: Error | null, stdout?: string | Buffer, stderr?: string | Buffer) => void
+) => unknown;
+
+export interface CreateRemotePlatformServiceOptions {
+  scope: string | WorkspaceScope;
+  sshBin?: string;
+  wslBin?: string;
+  dockerBin?: string;
+  execFileImpl?: ExecFileLike;
+  excludeDirs?: Iterable<string>;
+  getAppState?: (params?: unknown) => Promise<unknown> | unknown;
+  timeoutMs?: number;
+}
+
+export interface RemotePlatformService {
+  scope: RemoteScope;
+  methods: Readonly<Record<string, PlatformMethod>>;
+  call<T = unknown>(method: PlatformMethod | "terminal/list" | string, params?: Record<string, unknown>): Promise<T>;
+  fsList(params?: Omit<FsListParams, "workspacePath">): Promise<FsListResult>;
+  fsRead(params: Omit<FsReadParams, "workspacePath">): Promise<FsReadResult>;
+  gitStatus(params?: Omit<GitStatusParams, "workspacePath">): Promise<GitStatusResult>;
+  gitDiff(params?: Omit<GitDiffParams, "workspacePath">): Promise<GitDiffResult>;
+  dispose(): Promise<void>;
+}
+
+export function createRemotePlatformService(
+  options: CreateRemotePlatformServiceOptions
+): RemotePlatformService;
+
