@@ -350,6 +350,8 @@ export interface GitDiffResult {
 
 export interface CreatePlatformServiceOptions {
   workspacePath?: string;
+  terminalManager?: TerminalManager | boolean;
+  terminalOwnerId?: string;
   pickWorkspace?: (params?: unknown) => Promise<string | null> | string | null;
   getAppState?: (params?: unknown) => Promise<unknown> | unknown;
   excludeDirs?: Iterable<string>;
@@ -357,12 +359,13 @@ export interface CreatePlatformServiceOptions {
 
 export interface PlatformService {
   methods: Readonly<Record<string, PlatformMethod>>;
-  call<T = unknown>(method: PlatformMethod | string, params?: Record<string, unknown>): Promise<T>;
+  call<T = unknown>(method: PlatformMethod | "terminal/list" | string, params?: Record<string, unknown>): Promise<T>;
   fsList(params?: Omit<FsListParams, "workspacePath"> & { workspacePath?: string }): Promise<FsListResult>;
   fsRead(params: Omit<FsReadParams, "workspacePath"> & { workspacePath?: string }): Promise<FsReadResult>;
   gitStatus(params?: Omit<GitStatusParams, "workspacePath"> & { workspacePath?: string }): Promise<GitStatusResult>;
   gitDiff(params?: Omit<GitDiffParams, "workspacePath"> & { workspacePath?: string }): Promise<GitDiffResult>;
   resolveSafeWorkspacePath(relPath?: string): string;
+  dispose(): Promise<void>;
 }
 
 export function resolveSafeWorkspacePath(workspacePath: string, relPath?: string): string;
@@ -371,3 +374,107 @@ export function fsRead(params: FsReadParams): Promise<FsReadResult>;
 export function gitStatus(params: GitStatusParams): Promise<GitStatusResult>;
 export function gitDiff(params: GitDiffParams): Promise<GitDiffResult>;
 export function createPlatformService(options?: CreatePlatformServiceOptions): PlatformService;
+
+// terminal-service.js
+export type TerminalMode = "pty" | "pipe";
+
+export const DEFAULT_COLS: number;
+export const DEFAULT_ROWS: number;
+
+export interface TerminalManagerOptions {
+  workspacePath?: string;
+  ptyModule?: { spawn: (...args: unknown[]) => unknown } | null;
+  defaultShell?: string;
+  killGraceMs?: number;
+  maxTerminals?: number;
+}
+
+export interface TerminalCreateParams {
+  cwd?: string;
+  cols?: number;
+  rows?: number;
+  shell?: string;
+  args?: readonly string[];
+  env?: Record<string, string>;
+  workspacePath?: string;
+  ownerId?: string;
+}
+
+export interface TerminalCreateResult {
+  terminalId: string;
+  pid: number | null;
+  cwd: string;
+  mode: TerminalMode;
+  cols: number;
+  rows: number;
+}
+
+export interface TerminalInfo {
+  terminalId: string;
+  pid: number | null;
+  cwd: string;
+  mode: TerminalMode;
+  cols: number;
+  rows: number;
+  createdAt: number;
+}
+
+export interface TerminalDataEvent {
+  terminalId: string;
+  data: string;
+}
+
+export interface TerminalExitEvent {
+  terminalId: string;
+  code: number | null;
+  signal: string | null;
+}
+
+export interface TerminalWriteParams {
+  terminalId: string;
+  data: string;
+  ownerId?: string;
+  workspacePath?: string;
+}
+
+export interface TerminalResizeParams {
+  terminalId: string;
+  cols: number;
+  rows: number;
+  ownerId?: string;
+  workspacePath?: string;
+}
+
+export interface TerminalKillParams {
+  terminalId: string;
+  ownerId?: string;
+  workspacePath?: string;
+}
+
+export interface TerminalListParams {
+  ownerId?: string;
+  workspacePath?: string;
+}
+
+export class TerminalManager {
+  readonly workspacePath: string | null;
+  constructor(options?: TerminalManagerOptions);
+  onData(cb: (event: TerminalDataEvent) => void): () => void;
+  onExit(cb: (event: TerminalExitEvent) => void): () => void;
+  create(params?: TerminalCreateParams): TerminalCreateResult;
+  write(params: TerminalWriteParams): { ok: true; terminalId: string };
+  resize(params: TerminalResizeParams): {
+    ok: true;
+    terminalId: string;
+    cols: number;
+    rows: number;
+    mode: TerminalMode;
+    resized: boolean;
+  };
+  kill(params: TerminalKillParams): { ok: true; terminalId: string };
+  get(terminalId: string): (TerminalInfo & { workspacePath: string; ownerId: string | null }) | undefined;
+  list(params?: TerminalListParams): TerminalInfo[];
+  killAll(): Promise<void>;
+}
+
+export function tryLoadNodePty(): { spawn: (...args: unknown[]) => unknown } | null;

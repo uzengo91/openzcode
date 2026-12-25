@@ -5,6 +5,7 @@ const runtimeHandle = require("./runtime-handle");
 const workspacePool = require("./workspace-pool");
 const sessionLayer = require("./session-layer");
 const platformService = require("./platform-service");
+const terminalService = require("./terminal-service");
 
 module.exports = {
   ...rpcClient,
@@ -12,4 +13,5 @@ module.exports = {
   ...workspacePool,
   ...sessionLayer,
   ...platformService,
+  ...terminalService,
 };

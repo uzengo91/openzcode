@@ -4,7 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -33,6 +35,7 @@ const {
   gitStatus,
   gitDiff,
   createPlatformService,
+  TerminalManager,
 } = host;
 
 function makeTempDir(prefix = "openzcode-host-test-") {
@@ -320,9 +323,10 @@ test("RpcClient: strict LF framing, multicast notifications, timeout, abort, and
 // ---------------------------------------------------------------------------
 
 test("resolveCliPath follows documented resolution priority", () => {
-  const repoBundle = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../cli/dist/openzcode.cjs");
-  const releaseBundle = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../openzcode.cjs");
-  const sourceFallback = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../cli/src/index.js");
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const repoBundle = path.resolve(testDir, "../../cli/dist/openzcode.cjs");
+  const releaseBundle = path.resolve(testDir, "../../openzcode.cjs");
+  const sourceFallback = path.resolve(testDir, "../../cli/src/index.js");
 
   assert.equal(resolveCliPath({ cliPath: "/custom/cli.cjs", env: { OPENZCODE_CLI_PATH: "/env/cli.cjs" } }), "/custom/cli.cjs");
   assert.equal(resolveCliPath({ env: { OPENZCODE_CLI_PATH: "/env/cli.cjs" } }), "/env/cli.cjs");
@@ -520,13 +524,55 @@ test("RuntimeHandle: killChild SIGKILL fallback kills a child that ignores SIGTE
         }),
       ]);
 
-      assert.equal(exitInfo.signal, "SIGKILL");
+      if (process.platform === "win32") {
+        // Windows does not support catchable POSIX SIGTERM: child.kill("SIGTERM")
+        // invokes TerminateProcess immediately and reports signal "SIGTERM".
+        assert.ok(
+          exitInfo.signal === "SIGTERM" || exitInfo.signal === "SIGKILL",
+          `Expected forced termination signal on Windows, got ${JSON.stringify(exitInfo)}`
+        );
+      } else {
+        assert.equal(exitInfo.signal, "SIGKILL");
+      }
     } finally {
       await handle.shutdown();
     }
   } finally {
     cleanupDir(root);
   }
+});
+
+test("RuntimeHandle: killChild escalates SIGTERM -> SIGKILL using saved local child ref", async () => {
+  const signals = [];
+  const fakeChild = new EventEmitter();
+  fakeChild.pid = 99999;
+  fakeChild.exitCode = null;
+  fakeChild.signalCode = null;
+  fakeChild.kill = (sig) => {
+    signals.push(sig);
+    if (sig === "SIGKILL") {
+      fakeChild.signalCode = "SIGKILL";
+      fakeChild.emit("exit", null, "SIGKILL");
+    }
+    return true;
+  };
+
+  const handle = new RuntimeHandle({
+    workspacePath: os.tmpdir(),
+    killGraceMs: 40,
+  });
+  handle.proc = fakeChild;
+  handle.ready = true;
+
+  handle.killChild();
+  assert.equal(handle.proc, null);
+  assert.deepEqual(signals, ["SIGTERM"]);
+
+  await waitFor(() => signals.includes("SIGKILL"), {
+    timeoutMs: 1000,
+    message: "Expected SIGKILL escalation after killGraceMs",
+  });
+  assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
 });
 
 // ---------------------------------------------------------------------------
@@ -1066,6 +1112,190 @@ test("platform-service: gitStatus/gitDiff on real git repo, non-git degradation,
       service.call("does/not-exist"),
       (err) => err.code === "METHOD_NOT_FOUND" && err.rpcCode === -32601
     );
+  } finally {
+    cleanupDir(root);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 7. TerminalManager
+// ---------------------------------------------------------------------------
+
+test("TerminalManager: pipe mode create/write/resize/list/kill, TERM=xterm-256color, and killAll cleanup", async () => {
+  const root = makeTempDir();
+  try {
+    const ws = path.join(root, "ws");
+    const sub = path.join(ws, "sub");
+    fs.mkdirSync(sub, { recursive: true });
+
+    const manager = new TerminalManager({
+      workspacePath: ws,
+      ptyModule: null, // Force pipe fallback deterministically.
+      killGraceMs: 150,
+    });
+
+    const dataChunks = [];
+    const exits = [];
+    manager.onData((ev) => dataChunks.push(ev));
+    manager.onExit((ev) => exits.push(ev));
+
+    const created = manager.create({ cwd: "sub", cols: 100, rows: 30 });
+    assert.ok(created.terminalId.startsWith("term_"));
+    assert.ok(Number.isInteger(created.pid) && created.pid > 0);
+    assert.equal(created.cwd, fs.realpathSync(sub));
+    assert.equal(created.mode, "pipe");
+    assert.equal(manager.list().length, 1);
+
+    const resized = manager.resize({ terminalId: created.terminalId, cols: 120, rows: 40 });
+    assert.equal(resized.cols, 120);
+    assert.equal(resized.rows, 40);
+    assert.equal(resized.mode, "pipe");
+    assert.equal(resized.resized, false);
+
+    const cmd = process.platform === "win32" ? "echo HELLO_TERM & echo %TERM%\r\n" : "echo HELLO_TERM:$TERM\n";
+    manager.write({ terminalId: created.terminalId, data: cmd });
+
+    await waitFor(
+      () => dataChunks.filter((c) => c.terminalId === created.terminalId).map((c) => c.data).join("").includes("HELLO_TERM"),
+      { timeoutMs: 4000, message: "Expected terminal stdout output" }
+    );
+    const out = dataChunks.filter((c) => c.terminalId === created.terminalId).map((c) => c.data).join("");
+    assert.ok(out.includes("xterm-256color"), `Expected TERM=xterm-256color in output: ${out}`);
+
+    manager.kill({ terminalId: created.terminalId });
+    await waitFor(() => exits.some((e) => e.terminalId === created.terminalId), {
+      timeoutMs: 3000,
+      message: "Expected terminal exit event after kill",
+    });
+    assert.equal(manager.list().length, 0);
+
+    // Spawn two terminals and ensure killAll tears down all of them cleanly.
+    const t1 = manager.create({ cwd: "." });
+    const t2 = manager.create({ cwd: "sub" });
+    assert.equal(manager.list().length, 2);
+    await manager.killAll();
+    assert.equal(manager.list().length, 0);
+    assert.ok(exits.some((e) => e.terminalId === t1.terminalId));
+    assert.ok(exits.some((e) => e.terminalId === t2.terminalId));
+  } finally {
+    cleanupDir(root);
+  }
+});
+
+test("TerminalManager: cwd escapes blocked, owner/workspace isolation enforced, and pty mode fallback", async () => {
+  const root = makeTempDir();
+  try {
+    const wsA = path.join(root, "ws-a");
+    const wsB = path.join(root, "ws-b");
+    fs.mkdirSync(wsA, { recursive: true });
+    fs.mkdirSync(wsB, { recursive: true });
+    fs.symlinkSync(wsB, path.join(wsA, "escape-link"));
+
+    const manager = new TerminalManager({ workspacePath: wsA, ptyModule: null, killGraceMs: 100 });
+    try {
+      for (const badCwd of ["../ws-b", wsB, "escape-link", "bad\0dir"]) {
+        assert.throws(
+          () => manager.create({ cwd: badCwd }),
+          (err) => err && (err.code === "PATH_OUTSIDE_WORKSPACE" || err.code === "INVALID_PATH"),
+          `Expected cwd rejection for ${badCwd}`
+        );
+      }
+
+      // Calling create with workspacePath override must still stay locked to wsA.
+      const tA = manager.create({ workspacePath: wsB, ownerId: "owner-a" });
+      assert.equal(tA.cwd, fs.realpathSync(wsA));
+      assert.equal(manager.list({ ownerId: "owner-b" }).length, 0);
+      assert.equal(manager.list({ ownerId: "owner-a" }).length, 1);
+
+      assert.throws(
+        () => manager.write({ terminalId: tA.terminalId, data: "hi\n", ownerId: "owner-b" }),
+        (err) => err && err.code === "TERMINAL_NOT_FOUND"
+      );
+      assert.throws(
+        () => manager.resize({ terminalId: tA.terminalId, cols: 90, rows: 30, ownerId: "owner-b" }),
+        (err) => err && err.code === "TERMINAL_NOT_FOUND"
+      );
+      assert.throws(
+        () => manager.kill({ terminalId: tA.terminalId, ownerId: "owner-b" }),
+        (err) => err && err.code === "TERMINAL_NOT_FOUND"
+      );
+      assert.throws(
+        () => manager.write({ terminalId: tA.terminalId, data: "hi\n", workspacePath: wsB }),
+        (err) => err && err.code === "TERMINAL_NOT_FOUND"
+      );
+    } finally {
+      await manager.killAll();
+    }
+
+    // Mock node-pty happy path.
+    const ptyCalls = { resize: [], write: [], killed: 0 };
+    const mockPty = {
+      spawn() {
+        let onDataCb = null;
+        let onExitCb = null;
+        return {
+          pid: 42424,
+          onData(cb) { onDataCb = cb; },
+          onExit(cb) { onExitCb = cb; },
+          write(d) {
+            ptyCalls.write.push(d);
+            if (onDataCb) onDataCb(`PTY:${d}`);
+          },
+          resize(c, r) { ptyCalls.resize.push({ c, r }); },
+          kill() {
+            ptyCalls.killed += 1;
+            if (onExitCb) onExitCb({ exitCode: 0, signal: 0 });
+          },
+        };
+      },
+    };
+    const ptyManager = new TerminalManager({ workspacePath: wsA, ptyModule: mockPty });
+    const ptyData = [];
+    ptyManager.onData((ev) => ptyData.push(ev.data));
+    const pt = ptyManager.create({ cols: 80, rows: 24 });
+    assert.equal(pt.mode, "pty");
+    assert.equal(pt.pid, 42424);
+    ptyManager.write({ terminalId: pt.terminalId, data: "ls" });
+    assert.deepEqual(ptyData, ["PTY:ls"]);
+    const rz = ptyManager.resize({ terminalId: pt.terminalId, cols: 132, rows: 43 });
+    assert.equal(rz.resized, true);
+    assert.deepEqual(ptyCalls.resize, [{ c: 132, r: 43 }]);
+    await ptyManager.killAll();
+    assert.equal(ptyCalls.killed, 1);
+
+    // Broken node-pty spawn smoothly falls back to pipe mode.
+    const fallbackManager = new TerminalManager({
+      workspacePath: wsA,
+      ptyModule: { spawn() { throw new Error("pty unavailable"); } },
+      killGraceMs: 100,
+    });
+    try {
+      const fb = fallbackManager.create({});
+      assert.equal(fb.mode, "pipe");
+    } finally {
+      await fallbackManager.killAll();
+    }
+
+    // createPlatformService lazy owned terminalManager + dispose()
+    const svc = createPlatformService({ workspacePath: wsA, terminalManager: true });
+    try {
+      const created = await svc.call(PLATFORM_METHODS.TERMINAL_CREATE, { cwd: "." });
+      assert.ok(created.terminalId);
+      const listed = await svc.call("terminal/list");
+      assert.equal(listed.terminals.length, 1);
+      await svc.call(PLATFORM_METHODS.TERMINAL_RESIZE, {
+        terminalId: created.terminalId,
+        cols: 90,
+        rows: 25,
+      });
+      await svc.call(PLATFORM_METHODS.TERMINAL_WRITE, {
+        terminalId: created.terminalId,
+        data: process.platform === "win32" ? "echo ok\r\n" : "echo ok\n",
+      });
+      await svc.call(PLATFORM_METHODS.TERMINAL_KILL, { terminalId: created.terminalId });
+    } finally {
+      await svc.dispose();
+    }
   } finally {
     cleanupDir(root);
   }
