@@ -1,0 +1,472 @@
+"use strict";
+
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 unambiguous chars (5 bits/char)
+const DEFAULT_PAIRING_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_PAIRING_MAX_ATTEMPTS = 5;
+const DEFAULT_PAIRING_LENGTH = 8;
+const DEFAULT_USER_MAX_FAILED_ATTEMPTS = 10;
+const DEFAULT_USER_WINDOW_MS = 10 * 60 * 1000;
+const BINDINGS_FILENAME = "channels-bindings.json";
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function sha256Buffer(value) {
+  return crypto.createHash("sha256").update(String(value), "utf8").digest();
+}
+
+/**
+ * Constant-time string comparison via SHA-256 digests + `crypto.timingSafeEqual`
+ * so neither content nor length leaks via timing side-channels.
+ */
+function safeEqualString(provided, expected) {
+  if (typeof provided !== "string" || typeof expected !== "string") return false;
+  if (!provided || !expected) return false;
+  return crypto.timingSafeEqual(sha256Buffer(provided), sha256Buffer(expected));
+}
+
+/**
+ * Constant-time comparison between a precomputed SHA-256 digest and a candidate string.
+ */
+function safeEqualDigest(candidate, expectedDigest) {
+  if (typeof candidate !== "string" || !candidate) return false;
+  if (!Buffer.isBuffer(expectedDigest) || expectedDigest.length !== 32) return false;
+  return crypto.timingSafeEqual(sha256Buffer(candidate), expectedDigest);
+}
+
+function normalizeId(value) {
+  if (value === null || value === undefined) return "";
+  const s = String(value).trim();
+  if (!s || UNSAFE_KEYS.has(s)) return "";
+  return s;
+}
+
+function normalizeChannel(channel) {
+  return normalizeId(channel).toLowerCase();
+}
+
+function normalizePairingCode(code) {
+  if (typeof code !== "string") return "";
+  return code.trim().toUpperCase().replace(/\s+/g, "");
+}
+
+function bindingKey(channel, userId, chatId) {
+  return `${normalizeChannel(channel)}\0${normalizeId(userId)}\0${normalizeId(chatId)}`;
+}
+
+function chatKey(channel, chatId) {
+  return `${normalizeChannel(channel)}:${normalizeId(chatId)}`;
+}
+
+/**
+ * Generate a cryptographically random one-time pairing code string.
+ */
+function generatePairingCode(length = DEFAULT_PAIRING_LENGTH) {
+  const len = Number.isInteger(length) && length >= 6 && length <= 64 ? length : DEFAULT_PAIRING_LENGTH;
+  let out = "";
+  for (let i = 0; i < len; i += 1) {
+    out += PAIRING_ALPHABET[crypto.randomInt(0, PAIRING_ALPHABET.length)];
+  }
+  return out;
+}
+
+function normalizeAllowSet(list) {
+  const set = new Set();
+  if (!list) return set;
+  const iterable = list instanceof Set || Array.isArray(list) ? list : [];
+  for (const raw of iterable) {
+    const entry = normalizeId(raw);
+    if (!entry) continue;
+    const colonIdx = entry.indexOf(":");
+    if (colonIdx > 0) {
+      const ch = entry.slice(0, colonIdx).trim().toLowerCase();
+      const id = entry.slice(colonIdx + 1).trim();
+      if (ch && id) set.add(`${ch}:${id}`);
+    } else {
+      set.add(entry);
+    }
+  }
+  return set;
+}
+
+function matchesAllowSet(set, channel, id) {
+  if (!set || set.size === 0 || !id) return false;
+  const ch = normalizeChannel(channel);
+  const normId = normalizeId(id);
+  if (!normId) return false;
+  if (ch && set.has(`${ch}:${normId}`)) return true;
+  return set.has(normId);
+}
+
+function atomicWriteJson0600(filePath, data) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const suffix = `${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  const tmpPath = `${filePath}.${suffix}`;
+  const serialized = JSON.stringify(data, null, 2) + "\n";
+  try {
+    fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
+    try {
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {
+      // Non-POSIX filesystems (e.g. Windows) may ignore chmod.
+    }
+    fs.renameSync(tmpPath, filePath);
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch {
+      // Best-effort on non-POSIX filesystems.
+    }
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+}
+
+/**
+ * Default-deny channel authorization store supporting explicit allowlists,
+ * single-use expiring rate-limited pairing codes verified with `timingSafeEqual`,
+ * and `0600` atomic binding/session persistence.
+ */
+class ChannelAuthStore {
+  constructor(options = {}) {
+    this.configDir = typeof options.configDir === "string" && options.configDir.trim()
+      ? path.resolve(options.configDir.trim())
+      : null;
+    this.filePath = typeof options.filePath === "string" && options.filePath.trim()
+      ? path.resolve(options.filePath.trim())
+      : this.configDir
+        ? path.join(this.configDir, BINDINGS_FILENAME)
+        : null;
+    this.allowedUsers = normalizeAllowSet(options.allowedUsers);
+    this.allowedChats = normalizeAllowSet(options.allowedChats);
+    this.defaultTtlMs =
+      typeof options.pairingTtlMs === "number" && options.pairingTtlMs > 0
+        ? options.pairingTtlMs
+        : DEFAULT_PAIRING_TTL_MS;
+    this.defaultMaxAttempts =
+      Number.isInteger(options.pairingMaxAttempts) && options.pairingMaxAttempts >= 1
+        ? options.pairingMaxAttempts
+        : DEFAULT_PAIRING_MAX_ATTEMPTS;
+    this.userMaxFailedAttempts =
+      Number.isInteger(options.userMaxFailedAttempts) && options.userMaxFailedAttempts >= 1
+        ? options.userMaxFailedAttempts
+        : DEFAULT_USER_MAX_FAILED_ATTEMPTS;
+    this.userWindowMs =
+      typeof options.userWindowMs === "number" && options.userWindowMs > 0
+        ? options.userWindowMs
+        : DEFAULT_USER_WINDOW_MS;
+    this.now = typeof options.now === "function" ? options.now : () => Date.now();
+
+    /** @type {Map<string, { channel: string, userId: string, chatId: string, pairedAt: number }>} */
+    this.bindings = new Map();
+    /** @type {Map<string, string>} chatKey -> sessionId */
+    this.sessions = new Map();
+    /** @type {Array<{ id: string, digest: Buffer, expiresAt: number, maxAttempts: number, attempts: number, channel: string | null }>} */
+    this._pairingCodes = [];
+    /** @type {Map<string, number[]>} */
+    this._userFailures = new Map();
+
+    if (this.filePath) {
+      this.load();
+    }
+  }
+
+  load() {
+    if (!this.filePath || !fs.existsSync(this.filePath)) return;
+    let raw;
+    try {
+      raw = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
+    } catch {
+      // Corrupt state fails closed with empty bindings.
+      return;
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+
+    if (Array.isArray(raw.bindings)) {
+      for (const item of raw.bindings) {
+        if (!item || typeof item !== "object") continue;
+        const channel = normalizeChannel(item.channel);
+        const userId = normalizeId(item.userId);
+        const chatId = normalizeId(item.chatId);
+        if (!channel || !userId || !chatId) continue;
+        const key = bindingKey(channel, userId, chatId);
+        this.bindings.set(key, {
+          channel,
+          userId,
+          chatId,
+          pairedAt: typeof item.pairedAt === "number" && Number.isFinite(item.pairedAt) ? item.pairedAt : 0,
+        });
+      }
+    }
+
+    if (raw.sessions && typeof raw.sessions === "object" && !Array.isArray(raw.sessions)) {
+      for (const [key, sessionId] of Object.entries(raw.sessions)) {
+        if (UNSAFE_KEYS.has(key)) continue;
+        const sid = normalizeId(sessionId);
+        if (!sid) continue;
+        this.sessions.set(key, sid);
+      }
+    }
+  }
+
+  save() {
+    if (!this.filePath) return;
+    const sessionsObj = Object.create(null);
+    for (const [k, v] of this.sessions.entries()) {
+      if (!UNSAFE_KEYS.has(k) && v) {
+        sessionsObj[k] = v;
+      }
+    }
+    const payload = {
+      version: 1,
+      bindings: Array.from(this.bindings.values()),
+      sessions: sessionsObj,
+    };
+    atomicWriteJson0600(this.filePath, payload);
+  }
+
+  _pruneExpired(ts = this.now()) {
+    const expired = [];
+    const active = [];
+    for (const rec of this._pairingCodes) {
+      if (ts >= rec.expiresAt) {
+        expired.push(rec);
+      } else {
+        active.push(rec);
+      }
+    }
+    this._pairingCodes = active;
+    return expired;
+  }
+
+  _recordUserFailure(uKey, ts) {
+    const prev = this._userFailures.get(uKey) || [];
+    const cutoff = ts - this.userWindowMs;
+    const kept = prev.filter((t) => t > cutoff);
+    kept.push(ts);
+    this._userFailures.set(uKey, kept);
+    return kept.length;
+  }
+
+  _isUserRateLimited(uKey, ts) {
+    const prev = this._userFailures.get(uKey);
+    if (!prev || prev.length === 0) return false;
+    const cutoff = ts - this.userWindowMs;
+    const kept = prev.filter((t) => t > cutoff);
+    if (kept.length === 0) {
+      this._userFailures.delete(uKey);
+      return false;
+    }
+    this._userFailures.set(uKey, kept);
+    return kept.length >= this.userMaxFailedAttempts;
+  }
+
+  /**
+   * Issue a new single-use pairing code stored only as a SHA-256 digest in memory.
+   */
+  generatePairingCode(options = {}) {
+    const ts = this.now();
+    this._pruneExpired(ts);
+    const ttlMs = typeof options.ttlMs === "number" && options.ttlMs > 0 ? options.ttlMs : this.defaultTtlMs;
+    const maxAttempts =
+      Number.isInteger(options.maxAttempts) && options.maxAttempts >= 1
+        ? options.maxAttempts
+        : this.defaultMaxAttempts;
+    const channel = options.channel ? normalizeChannel(options.channel) : null;
+    const code = generatePairingCode(options.length || DEFAULT_PAIRING_LENGTH);
+    const record = {
+      id: crypto.randomBytes(6).toString("hex"),
+      digest: sha256Buffer(normalizePairingCode(code)),
+      expiresAt: ts + ttlMs,
+      maxAttempts,
+      attempts: 0,
+      channel: channel || null,
+    };
+    this._pairingCodes.push(record);
+    return {
+      code,
+      expiresAt: record.expiresAt,
+      ttlMs,
+      maxAttempts,
+      channel: record.channel,
+    };
+  }
+
+  /**
+   * Verify a pairing code in constant time and bind `(channel, userId, chatId)` on success.
+   */
+  pair({ code, channel, userId, chatId }) {
+    const ch = normalizeChannel(channel);
+    const uid = normalizeId(userId);
+    const cid = normalizeId(chatId);
+    if (!ch || !uid || !cid) {
+      return { ok: false, reason: "invalid_identity" };
+    }
+
+    const ts = this.now();
+    const uKey = `${ch}\0${uid}`;
+    if (this._isUserRateLimited(uKey, ts)) {
+      return { ok: false, reason: "rate_limited" };
+    }
+
+    const normalizedCode = normalizePairingCode(code);
+    if (!normalizedCode) {
+      this._recordUserFailure(uKey, ts);
+      return { ok: false, reason: "invalid_code" };
+    }
+
+    const expiredRecords = this._pruneExpired(ts);
+
+    // Check active records without short-circuiting so timing does not leak which code matched.
+    let matchedIndex = -1;
+    let channelMismatch = false;
+    for (let i = 0; i < this._pairingCodes.length; i += 1) {
+      const rec = this._pairingCodes[i];
+      const eq = safeEqualDigest(normalizedCode, rec.digest);
+      if (eq) {
+        if (rec.channel && rec.channel !== ch) {
+          channelMismatch = true;
+        } else if (matchedIndex === -1) {
+          matchedIndex = i;
+        }
+      }
+    }
+
+    if (matchedIndex >= 0) {
+      const rec = this._pairingCodes[matchedIndex];
+      this._pairingCodes.splice(matchedIndex, 1);
+      this._userFailures.delete(uKey);
+      this.bind({ channel: ch, userId: uid, chatId: cid, pairedAt: ts });
+      return { ok: true, binding: { channel: ch, userId: uid, chatId: cid, pairedAt: ts } };
+    }
+
+    let matchedExpired = false;
+    for (const rec of expiredRecords) {
+      if (safeEqualDigest(normalizedCode, rec.digest)) {
+        matchedExpired = true;
+      }
+    }
+
+    // Penalize attempt counters on active candidate codes to prevent brute-force guessing.
+    let exhausted = false;
+    const remaining = [];
+    for (const rec of this._pairingCodes) {
+      if (!rec.channel || rec.channel === ch) {
+        rec.attempts += 1;
+        if (rec.attempts >= rec.maxAttempts) {
+          exhausted = true;
+          continue;
+        }
+      }
+      remaining.push(rec);
+    }
+    this._pairingCodes = remaining;
+
+    this._recordUserFailure(uKey, ts);
+
+    if (channelMismatch) {
+      return { ok: false, reason: "channel_mismatch" };
+    }
+    if (matchedExpired) {
+      return { ok: false, reason: "expired" };
+    }
+    if (exhausted) {
+      return { ok: false, reason: "max_attempts_exceeded" };
+    }
+    return { ok: false, reason: "invalid_code" };
+  }
+
+  bind({ channel, userId, chatId, pairedAt = this.now() }) {
+    const ch = normalizeChannel(channel);
+    const uid = normalizeId(userId);
+    const cid = normalizeId(chatId);
+    if (!ch || !uid || !cid) {
+      throw new TypeError("bind requires non-empty channel, userId, and chatId");
+    }
+    const entry = { channel: ch, userId: uid, chatId: cid, pairedAt };
+    this.bindings.set(bindingKey(ch, uid, cid), entry);
+    this.save();
+    return entry;
+  }
+
+  unbind({ channel, userId, chatId }) {
+    const removed = this.bindings.delete(bindingKey(channel, userId, chatId));
+    if (removed) this.save();
+    return removed;
+  }
+
+  /**
+   * Default-deny authorization check: only allowlisted users/chats or explicitly paired
+   * `(channel, userId, chatId)` tuples are permitted.
+   */
+  isAuthorized({ channel, userId, chatId } = {}) {
+    const ch = normalizeChannel(channel);
+    const uid = normalizeId(userId);
+    const cid = normalizeId(chatId);
+    if (!ch || (!uid && !cid)) return false;
+
+    if (uid && matchesAllowSet(this.allowedUsers, ch, uid)) return true;
+    if (cid && matchesAllowSet(this.allowedChats, ch, cid)) return true;
+    if (uid && cid && this.bindings.has(bindingKey(ch, uid, cid))) return true;
+    return false;
+  }
+
+  getActiveSession(channel, chatId) {
+    const ch = normalizeChannel(channel);
+    const cid = normalizeId(chatId);
+    if (!ch || !cid) return null;
+    return this.sessions.get(chatKey(ch, cid)) || null;
+  }
+
+  setActiveSession(channel, chatId, sessionId) {
+    const ch = normalizeChannel(channel);
+    const cid = normalizeId(chatId);
+    const sid = normalizeId(sessionId);
+    if (!ch || !cid) {
+      throw new TypeError("setActiveSession requires non-empty channel and chatId");
+    }
+    const key = chatKey(ch, cid);
+    if (!sid) {
+      this.sessions.delete(key);
+    } else {
+      this.sessions.set(key, sid);
+    }
+    this.save();
+  }
+
+  listBindings() {
+    return Array.from(this.bindings.values()).map((b) => ({ ...b }));
+  }
+
+  getSessionRoutes() {
+    const routes = [];
+    for (const [k, sessionId] of this.sessions.entries()) {
+      const idx = k.indexOf(":");
+      if (idx <= 0) continue;
+      routes.push({
+        channel: k.slice(0, idx),
+        chatId: k.slice(idx + 1),
+        sessionId,
+      });
+    }
+    return routes;
+  }
+}
+
+module.exports = {
+  BINDINGS_FILENAME,
+  DEFAULT_PAIRING_TTL_MS,
+  DEFAULT_PAIRING_MAX_ATTEMPTS,
+  DEFAULT_PAIRING_LENGTH,
+  sha256Buffer,
+  safeEqualString,
+  safeEqualDigest,
+  generatePairingCode,
+  normalizePairingCode,
+  ChannelAuthStore,
+};

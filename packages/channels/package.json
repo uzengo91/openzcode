@@ -1,0 +1,12 @@
+{
+  "name": "@openzcode/channels",
+  "version": "0.6.0",
+  "private": true,
+  "description": "Zero-dependency Bot channel adapters and remote control bridge for @openzcode/server (Telegram, Feishu, WeChat/WeCom webhook)",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "node --test test/channels.test.mjs"
+  }
+}
