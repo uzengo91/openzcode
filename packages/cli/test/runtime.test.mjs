@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const shared = require("../../shared");
@@ -94,7 +95,7 @@ function createHarness({ maxHistory = 500, runTurnImpl, runCompactImpl } = {}) {
       if (!idOrName) return provider;
       return [provider, provider2].find((p) => p.id === idOrName || p.name === idOrName) || null;
     },
-    resolveWorkspace: (w) => w || tmp,
+    resolveWorkspace: (w) => (w ? path.resolve(w) : tmp),
     emitEvent: (sid, ev) => emittedEvents.push({ sid, ev }),
     runTurn: runTurnImpl || (async () => ({ ok: true })),
     runCompact: runCompactImpl || (async () => ({ compacted: false, reason: "mock" })),
@@ -376,7 +377,10 @@ test("CommandInbox: idempotency, CAS stale check, running sendText queueing, and
       payload: { goal: "Ship v2.0 unified kernel" },
     }));
     assert.equal(goalAck.status, "accepted");
-    assert.equal(h.projectionStore.getSessionSnapshot(sid).goal, "Ship v2.0 unified kernel");
+    const goalSnap = h.projectionStore.getSessionSnapshot(sid).goal;
+    assert.equal(goalSnap.text, "Ship v2.0 unified kernel");
+    assert.equal(goalSnap.active, true);
+    assert.equal(goalSnap.status, "active");
 
     const rewindAck = await h.inbox.dispatch(shared.createCommandEnvelope({
       commandId: "cmd_rewind",
@@ -593,7 +597,7 @@ test("ProjectionStore: delta continuation, gap fallback to snapshot, and logEpoc
 /* ---------------- 5. 4-tier execution modes & plan abort safety ---------------- */
 
 test("agent/loop: 4-tier permission modes (plan/ask/auto/full) and planMode abort cleanup", async () => {
-  const ws = "/tmp/my-ws";
+  const ws = path.resolve(os.tmpdir(), "my-ws");
   const always = new Set();
 
   assert.equal(needsApproval({ name: "bash", danger: true }, {}, "full", ws, always), false);
@@ -871,7 +875,7 @@ test("CommandInbox: createSession honors workspaceScope (string/object) and fall
 test("app-server subprocess: v2/command, v2/subscribe, legacy session/* compatibility, and garbage resilience", async () => {
   const cfgDir = makeTempDir("openzcode-as-cfg-");
   const wsDir = makeTempDir("openzcode-as-ws-");
-  const entry = path.resolve(new URL("../src/index.js", import.meta.url).pathname);
+  const entry = fileURLToPath(new URL("../src/index.js", import.meta.url));
 
   const proc = spawn(process.execPath, [entry, "app-server", "--stdio"], {
     env: {
@@ -948,7 +952,9 @@ test("app-server subprocess: v2/command, v2/subscribe, legacy session/* compatib
     assert.equal(goalAck.status, "accepted");
 
     const snap = await rpc.request("v2/snapshot", { topic });
-    assert.equal(snap.snapshot.goal, "verify e2e");
+    assert.equal(snap.snapshot.goal.text, "verify e2e");
+    assert.equal(snap.snapshot.goal.active, true);
+    assert.equal(snap.snapshot.goal.status, "active");
 
     // Legacy session/send against unreachable provider -> emits turn_done ok:false
     // Note: connection retry + loop retry takes ~20-25s against refused localhost port.

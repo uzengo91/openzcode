@@ -40,6 +40,9 @@ const {
   bumpPersistedLogEpoch,
 } = require("../runtime/projection-store");
 const { CommandInbox } = require("../runtime/command-inbox");
+const { GoalRunner } = require("../runtime/goal-runner");
+const { FileCheckpointStore } = require("../runtime/checkpoint");
+const { getSandboxStatus } = require("../sandbox");
 
 function resolveWorkspace(p) {
   const ws = p ? path.resolve(p) : dirs().workspace;
@@ -52,6 +55,8 @@ function runAppServer() {
   const baseDir = dirs().base;
   const storage = getStorage();
   const defaultWorkspace = resolveWorkspace(process.env.OPENZCODE_WORKSPACE);
+  const checkpointStore = new FileCheckpointStore({ configDir: baseDir });
+  const goalRunner = new GoalRunner();
 
   const rpc = createRpc({ input: process.stdin, output: process.stdout });
 
@@ -381,6 +386,10 @@ function runAppServer() {
         projectionStore.publishSessionsIndex(workspaceKey(session?.workspace || defaultWorkspace));
         break;
       }
+      case "checkpoint_rewound": {
+        if (!rpc.isClosed()) rpc.notify("checkpoint/rewound", { sessionId, ...event });
+        break;
+      }
       default:
         break;
     }
@@ -456,6 +465,8 @@ function runAppServer() {
     loadSessionMeta,
     saveSessionMeta,
     deleteSessionMeta,
+    goalRunner,
+    checkpointStore,
     runCompact: async ({ provider, storage: stg, sessionId, keepRecent, force }) => {
       const { summarize } = require("../compact");
       return summarize(provider, stg, sessionId, {
@@ -518,6 +529,7 @@ function runAppServer() {
           automations: automationService,
           memory,
           hooks: wsCtx.hooks,
+          checkpointStore,
           planMode: {
             forSession: (sid, opts = {}) => planMode.forSession(sid, {
               signal: opts.signal || signal,
@@ -583,7 +595,13 @@ function runAppServer() {
 
   /* ------------- v2.0 unified kernel RPC ------------- */
 
-  rpc.on("v2/command", guard((p) => inbox.dispatch(p)));
+  rpc.on("v2/command", guard(async (p) => {
+    const res = await inbox.dispatchWithMeta(p);
+    if (res && res.data !== undefined) {
+      return { ...res.ack, data: res.data };
+    }
+    return res.ack;
+  }));
 
   rpc.on("v2/subscribe", guard((p) => projectionStore.subscribe(p, (frame) => {
     if (!rpc.isClosed()) rpc.notify("v2/projection", frame);
@@ -984,10 +1002,27 @@ function runAppServer() {
   rpc.on("marketplace/addSource", guard((p) => { marketplace.addSource({ name: p.name, url: p.url, path: p.path }); return marketplace.sources(); }));
   rpc.on("marketplace/removeSource", guard((p) => marketplace.removeSource(p.name)));
 
-  /* ------------- browser / computer status ------------- */
+  /* ------------- browser / computer / checkpoint / sandbox status ------------- */
 
   const appBrowser = new BrowserManager();
   rpc.on("browser/status", guard(() => appBrowser.status()));
+  rpc.on("checkpoint/list", guard((p) => {
+    if (p.sessionId) {
+      const session = storage.getSession(p.sessionId);
+      if (!session) return { checkpoints: [] };
+      return {
+        checkpoints: checkpointStore.listCheckpoints({
+          workspace: session.workspace,
+          sessionId: session.id,
+        }),
+      };
+    }
+    const ws = p.workspace ? resolveWorkspace(p.workspace) : defaultWorkspace;
+    return {
+      checkpoints: checkpointStore.listWorkspaceCheckpoints({ workspace: ws }),
+    };
+  }));
+  rpc.on("sandbox/status", guard(() => getSandboxStatus({ config: configStore.load() })));
   rpc.on("computer/status", guard(async () => ({
     ...(await computer.computerStatus()),
     ax: await computer.axStatus(),

@@ -9,6 +9,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const { parseFrontmatter } = require("./skills");
+const { parseGoalCommand } = require("./runtime/goal-runner");
 
 function commandDirs({ workspace, plugins }) {
   const dirs = [];
@@ -57,4 +58,4 @@ function expand(inputText, { workspace, plugins }) {
   return { name: cmd.name, prompt, description: cmd.description };
 }
 
-module.exports = { discover, list, expand };
+module.exports = { discover, list, expand, parseGoalCommand };

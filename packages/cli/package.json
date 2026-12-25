@@ -8,7 +8,7 @@
   },
   "scripts": {
     "build": "node ../../scripts/build-cli.mjs",
-    "test": "node --test test/runtime.test.mjs"
+    "test": "node --test test/runtime.test.mjs test/phase2.test.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.24.0"
