@@ -509,15 +509,24 @@ async function gitDiff({
 /**
  * Create a local ADE IPlatformService dispatcher adhering to `@openzcode/shared` `PLATFORM_METHODS`.
  * When `workspacePath` is provided, it is authoritative and cannot be overridden by request params.
+ * Pass `terminalManager` (an instance of `TerminalManager`) or `true` to lazily create an owned
+ * instance; when omitted, `terminal/*` RPC methods throw `NOT_IMPLEMENTED`.
  */
 function createPlatformService({
   workspacePath,
+  terminalManager,
+  terminalOwnerId,
   pickWorkspace,
   getAppState,
   excludeDirs = DEFAULT_EXCLUDE_DIRS,
 } = {}) {
   let boundWorkspace =
     typeof workspacePath === "string" && workspacePath.trim() ? path.resolve(workspacePath) : null;
+  let activeTerminalManager =
+    terminalManager && typeof terminalManager === "object" ? terminalManager : null;
+  const ownsTerminalManager = terminalManager === true;
+  const ownerId =
+    typeof terminalOwnerId === "string" && terminalOwnerId.trim() ? terminalOwnerId.trim() : undefined;
 
   const resolveWs = (params) => {
     if (boundWorkspace) return boundWorkspace;
@@ -525,6 +534,29 @@ function createPlatformService({
       return path.resolve(params.workspacePath);
     }
     throw makeCodedError("No workspacePath configured for platform service", "INVALID_WORKSPACE");
+  };
+
+  const getTerminalManager = (method) => {
+    if (activeTerminalManager) return activeTerminalManager;
+    if (ownsTerminalManager) {
+      const { TerminalManager } = require("./terminal-service");
+      activeTerminalManager = new TerminalManager({
+        workspacePath: boundWorkspace || undefined,
+      });
+      return activeTerminalManager;
+    }
+    throw makeCodedError(`Platform method not implemented: ${method}`, "NOT_IMPLEMENTED");
+  };
+
+  const resolveTerminalScope = (params) => {
+    const scope = {};
+    if (boundWorkspace) {
+      scope.workspacePath = boundWorkspace;
+    } else if (params && typeof params.workspacePath === "string" && params.workspacePath.trim()) {
+      scope.workspacePath = path.resolve(params.workspacePath);
+    }
+    if (ownerId !== undefined) scope.ownerId = ownerId;
+    return scope;
   };
 
   async function call(method, params = {}) {
@@ -575,10 +607,47 @@ function createPlatformService({
         };
       }
 
-      case PLATFORM_METHODS.TERMINAL_CREATE:
-      case PLATFORM_METHODS.TERMINAL_WRITE:
-      case PLATFORM_METHODS.TERMINAL_RESIZE:
-      case PLATFORM_METHODS.TERMINAL_KILL:
+      case PLATFORM_METHODS.TERMINAL_CREATE: {
+        const tm = getTerminalManager(method);
+        const ws = resolveWs(params);
+        return tm.create({
+          ...params,
+          workspacePath: ws,
+          ownerId,
+        });
+      }
+
+      case PLATFORM_METHODS.TERMINAL_WRITE: {
+        const tm = getTerminalManager(method);
+        return tm.write({
+          ...params,
+          ...resolveTerminalScope(params),
+        });
+      }
+
+      case PLATFORM_METHODS.TERMINAL_RESIZE: {
+        const tm = getTerminalManager(method);
+        return tm.resize({
+          ...params,
+          ...resolveTerminalScope(params),
+        });
+      }
+
+      case PLATFORM_METHODS.TERMINAL_KILL: {
+        const tm = getTerminalManager(method);
+        return tm.kill({
+          ...params,
+          ...resolveTerminalScope(params),
+        });
+      }
+
+      case "terminal/list": {
+        const tm = getTerminalManager(method);
+        return {
+          terminals: tm.list(resolveTerminalScope(params)),
+        };
+      }
+
       case PLATFORM_METHODS.TERMINAL_DATA:
         throw makeCodedError(`Platform method not implemented: ${method}`, "NOT_IMPLEMENTED");
 
@@ -586,6 +655,14 @@ function createPlatformService({
         throw makeCodedError(`Unknown platform method: ${String(method)}`, "METHOD_NOT_FOUND", {
           rpcCode: -32601,
         });
+    }
+  }
+
+  async function dispose() {
+    if (ownsTerminalManager && activeTerminalManager) {
+      const tm = activeTerminalManager;
+      activeTerminalManager = null;
+      await tm.killAll();
     }
   }
 
@@ -597,6 +674,7 @@ function createPlatformService({
     gitStatus: (params = {}) => call(PLATFORM_METHODS.GIT_STATUS, params),
     gitDiff: (params = {}) => call(PLATFORM_METHODS.GIT_DIFF, params),
     resolveSafeWorkspacePath: (relPath) => resolveSafeWorkspacePath(resolveWs({}), relPath),
+    dispose,
   };
 }
 

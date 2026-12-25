@@ -17,6 +17,7 @@ const DEFAULT_FORWARDED_NOTIFICATIONS = Object.freeze([
   "session/event",
   "mcp/status",
   "automation/status",
+  "checkpoint/rewound",
   "engine/log",
 ]);
 

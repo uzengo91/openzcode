@@ -1,0 +1,12 @@
+{
+  "name": "@openzcode/server",
+  "version": "0.6.0",
+  "private": true,
+  "description": "OpenZCode standalone HTTP + WebSocket server sharing @openzcode/host runtimes across desktop, web, and remote clients",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "node --test test/server.test.mjs"
+  }
+}
