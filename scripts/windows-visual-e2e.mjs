@@ -207,8 +207,8 @@ function startInstalledWebServer() {
     const useCmd = process.platform === "win32" && fs.existsSync(binCmd);
     const cmd = useCmd ? binCmd : process.execPath;
     const args = useCmd
-      ? ["--web", "--workspace", DEMO_REPO, "--host", "127.0.0.1", "--port", "0", "--no-open"]
-      : [serverCli, "--workspace", DEMO_REPO, "--host", "127.0.0.1", "--port", "0", "--no-open"];
+      ? ["--web", "--workspace", DEMO_REPO, "--host", "127.0.0.1", "--port", "0"]
+      : [serverCli, "--workspace", DEMO_REPO, "--host", "127.0.0.1", "--port", "0"];
 
     const proc = spawn(cmd, args, {
       cwd: INSTALLED_DIR,
@@ -451,7 +451,6 @@ async function testElectronDesktop({ legacy = false }) {
     });
 
     const window = await electronApp.firstWindow({ timeout: 25000 });
-    await window.setViewportSize({ width: 1360, height: 860 }).catch(() => {});
     attachPageDiagnostics(window, legacy ? "electron-legacy" : "electron-ade");
     await window.waitForLoadState("domcontentloaded", { timeout: 20000 });
     await window.waitForTimeout(3500);

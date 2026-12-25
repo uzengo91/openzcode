@@ -6,7 +6,7 @@
 
 process.title = "openzcode-app";
 
-const { app, BrowserWindow, ipcMain, dialog } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, screen } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
@@ -34,13 +34,20 @@ let currentWorkspace = DEFAULT_WORKSPACE;
 let quitting = false;
 
 function createWindow() {
+  const workArea =
+    screen && typeof screen.getPrimaryDisplay === "function"
+      ? screen.getPrimaryDisplay().workAreaSize
+      : { width: 1360, height: 860 };
+  const width = Math.min(1360, workArea.width);
+  const height = Math.min(860, workArea.height);
   win = new BrowserWindow({
-    width: 1360,
-    height: 860,
-    minWidth: 940,
-    minHeight: 600,
+    width,
+    height,
+    minWidth: Math.min(940, workArea.width),
+    minHeight: Math.min(600, workArea.height),
     backgroundColor: "#0d1117",
     title: "OpenZCode",
+    autoHideMenuBar: process.platform !== "darwin",
     titleBarStyle: "hiddenInset",
     trafficLightPosition: { x: 14, y: 16 },
     webPreferences: {

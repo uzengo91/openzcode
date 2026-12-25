@@ -322,10 +322,10 @@ body {
 /* composer: card with toolbar (ZCode style) */
 .composer.card {
   border: 1px solid var(--border); border-radius: 12px; background: var(--bg-panel);
-  padding: 10px 12px 8px; display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 12px 8px; display: flex; flex-direction: column; align-items: stretch; gap: 8px;
 }
 .composer.card textarea {
-  border: none; background: transparent; padding: 2px 4px; max-height: 180px;
+  width: 100%; border: none; background: transparent; padding: 2px 4px; max-height: 180px;
 }
 .composer.card textarea:focus { border: none; }
 .composer-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
