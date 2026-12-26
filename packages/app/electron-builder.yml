@@ -12,7 +12,6 @@ files:
   - preload.js
   - package.json
   - host/**/*
-  - renderer/**/*
   - "!**/*.test.*"
   - "!test/**/*"
 
@@ -21,6 +20,7 @@ files:
 #   shared/         @openzcode/shared (package.json + src)
 #   host/           @openzcode/host (package.json + src)
 #   server/         @openzcode/server (package.json + src)
+#   channels/       @openzcode/channels (package.json + src)
 #   ui/dist/        @openzcode/ui static bundle (included when built)
 #   bin/            POSIX + Windows launchers
 extraResources:

@@ -30,12 +30,14 @@ function loadShared() {
 const { WorkspaceProcessPool, TerminalManager, createPlatformService } = loadHost();
 const {
   UNIFIED_PROTOCOL_VERSION,
-  PLATFORM_METHOD_SET,
+  ENGINE_EXTENSION_METHOD_SET,
+  APP_CONTROL_METHOD_SET,
   TOPICS,
   createLocalScope,
   workspaceKey: computeWorkspaceKey,
   normalizeMode,
   normalizeEffort,
+  isLocalPlatformMethod,
 } = loadShared();
 
 const FORWARDED_NOTIFICATIONS = Object.freeze([
@@ -262,7 +264,7 @@ class AgentProcessManager {
   rpcCall(method, params = {}) {
     const safeParams = params && typeof params === "object" ? params : {};
 
-    if (PLATFORM_METHOD_SET.has(method) || method === "terminal/list") {
+    if (isLocalPlatformMethod(method)) {
       try {
         const wsKey = this.workspaceKey;
         // Always pin platform calls to the active workspace to block workspacePath overrides.
@@ -284,11 +286,22 @@ class AgentProcessManager {
       }
     }
 
+    if (APP_CONTROL_METHOD_SET.has(method)) {
+      const err = new Error(`App control method "${method}" must be handled by the Electron main process`);
+      err.code = "METHOD_NOT_FOUND";
+      err.rpcCode = -32601;
+      return Promise.reject(err);
+    }
+
     let lease;
     try {
       lease = this._requireLease();
     } catch (err) {
       return Promise.reject(err);
+    }
+
+    if (ENGINE_EXTENSION_METHOD_SET.has(method)) {
+      return lease.handle.request(method, safeParams);
     }
 
     if (method === "v2/command") {

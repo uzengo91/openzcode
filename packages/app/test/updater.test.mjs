@@ -43,7 +43,7 @@ describe("packages/app updater & desktop packaging", () => {
     assert.equal(compareSemver("0.2.0", "0.10.0"), -1);
     assert.equal(compareSemver("v1.2.3", "1.2.3"), 0);
     assert.equal(compareSemver("1.2.3+build.1", "1.2.3+build.99"), 0);
-    assert.equal(parseSemver("v0.5.0-beta.2+sha.abc").normalized, "0.5.0-beta.2");
+    assert.equal(parseSemver("v0.6.0-beta.2+sha.abc").normalized, "0.6.0-beta.2");
 
     // SemVer 2.0.0 §11 precedence chain.
     const ordered = [
@@ -72,7 +72,7 @@ describe("packages/app updater & desktop packaging", () => {
       );
     }
 
-    assert.throws(() => compareSemver("0.5", "0.5.0"));
+    assert.throws(() => compareSemver("0.6", "0.6.0"));
     assert.throws(() => compareSemver("not-a-version", "1.0.0"));
     assert.throws(() => compareSemver("01.2.3", "1.2.3"));
   });
@@ -172,11 +172,11 @@ describe("packages/app updater & desktop packaging", () => {
 
     // Spoofed releaseUrl rejected.
     const badRelease = await checkForUpdates({
-      currentVersion: "0.5.0",
+      currentVersion: "0.6.0",
       fetchImpl: async () =>
         makeJsonResponse({
-          tag_name: "v0.6.0",
-          html_url: "http://github.com/uzengo91/openzcode/releases/tag/v0.6.0",
+          tag_name: "v0.7.0",
+          html_url: "http://github.com/uzengo91/openzcode/releases/tag/v0.7.0",
           assets: [],
         }),
     });
@@ -185,11 +185,11 @@ describe("packages/app updater & desktop packaging", () => {
 
     // Spoofed phishing asset URL rejected.
     const badAsset = await checkForUpdates({
-      currentVersion: "0.5.0",
+      currentVersion: "0.6.0",
       fetchImpl: async () =>
         makeJsonResponse({
-          tag_name: "v0.6.0",
-          html_url: "https://github.com/uzengo91/openzcode/releases/tag/v0.6.0",
+          tag_name: "v0.7.0",
+          html_url: "https://github.com/uzengo91/openzcode/releases/tag/v0.7.0",
           assets: [
             {
               name: "malware.dmg",
@@ -204,11 +204,11 @@ describe("packages/app updater & desktop packaging", () => {
 
     // Off-domain HTTP redirect target rejected.
     const badRedirect = await checkForUpdates({
-      currentVersion: "0.5.0",
+      currentVersion: "0.6.0",
       fetchImpl: async () => ({
         ...makeJsonResponse({
-          tag_name: "v0.6.0",
-          html_url: "https://github.com/uzengo91/openzcode/releases/tag/v0.6.0",
+          tag_name: "v0.7.0",
+          html_url: "https://github.com/uzengo91/openzcode/releases/tag/v0.7.0",
           assets: [],
         }),
         url: "https://evil.example/api/releases/latest",
@@ -220,7 +220,7 @@ describe("packages/app updater & desktop packaging", () => {
     // Path traversal in repo slug rejected without calling fetch.
     let called = false;
     const badRepo = await checkForUpdates({
-      currentVersion: "0.5.0",
+      currentVersion: "0.6.0",
       repo: "../evil",
       fetchImpl: async () => {
         called = true;
@@ -233,7 +233,7 @@ describe("packages/app updater & desktop packaging", () => {
   });
 
   it("verifySha256 validates matching buffers/files and rejects tampered or malformed digests", () => {
-    const payload = Buffer.from("OpenZCode release payload v0.5.0\n", "utf8");
+    const payload = Buffer.from("OpenZCode release payload v0.6.0\n", "utf8");
     const expected = crypto.createHash("sha256").update(payload).digest("hex");
 
     assert.equal(verifySha256(payload, expected), true);
@@ -261,7 +261,7 @@ describe("packages/app updater & desktop packaging", () => {
 
   it("checkForUpdates degrades gracefully on 403 rate-limit, 404, and offline network errors", async () => {
     const rateLimited = await checkForUpdates({
-      currentVersion: "0.5.0",
+      currentVersion: "0.6.0",
       fetchImpl: async () =>
         makeJsonResponse(
           { message: "API rate limit exceeded" },
@@ -272,14 +272,14 @@ describe("packages/app updater & desktop packaging", () => {
     assert.match(rateLimited.error, /rate limit/i);
 
     const notFound = await checkForUpdates({
-      currentVersion: "0.5.0",
+      currentVersion: "0.6.0",
       fetchImpl: async () => makeJsonResponse({ message: "Not Found" }, { status: 404 }),
     });
     assert.equal(notFound.updateAvailable, false);
     assert.match(notFound.error, /404/);
 
     const offline = await checkForUpdates({
-      currentVersion: "0.5.0",
+      currentVersion: "0.6.0",
       fetchImpl: async () => {
         throw new Error("ENOTFOUND api.github.com");
       },
@@ -288,9 +288,11 @@ describe("packages/app updater & desktop packaging", () => {
     assert.match(offline.error, /ENOTFOUND/);
   });
 
-  it("main.js exposes app/checkUpdate IPC without booting Electron or holding session state", async () => {
+  it("main.js exposes app/checkUpdate IPC and loads static error page when ui/dist is missing (no legacy fallback)", async () => {
     const origLoad = Module._load;
     const origFetch = globalThis.fetch;
+    const origLegacyEnv = process.env.OPENZCODE_LEGACY_UI;
+    const origConsoleError = console.error;
     const mainPath = path.join(APP_DIR, "main.js");
     const managerPath = path.join(APP_DIR, "host", "agent-process-manager.js");
     const cachedMain = require.cache[mainPath];
@@ -299,6 +301,9 @@ describe("packages/app updater & desktop packaging", () => {
     let rpcHandler = null;
     let readyCallback = null;
     let managerRpcCalls = 0;
+    const loadedFiles = [];
+    const loadedUrls = [];
+    const errorLogs = [];
 
     const fakeElectron = {
       app: {
@@ -309,13 +314,18 @@ describe("packages/app updater & desktop packaging", () => {
           },
         }),
         setAccessibilitySupportEnabled() {},
-        getVersion: () => "0.5.0",
+        getVersion: () => "0.6.0",
         on() {},
         quit() {},
       },
       BrowserWindow: class {
         constructor() {}
-        loadFile() {}
+        loadFile(filePath) {
+          loadedFiles.push(filePath);
+        }
+        loadURL(url) {
+          loadedUrls.push(url);
+        }
         on() {}
         isDestroyed() {
           return false;
@@ -347,11 +357,15 @@ describe("packages/app updater & desktop packaging", () => {
 
     globalThis.fetch = async () =>
       makeJsonResponse({
-        tag_name: "v0.6.0",
-        html_url: "https://github.com/uzengo91/openzcode/releases/tag/v0.6.0",
+        tag_name: "v0.7.0",
+        html_url: "https://github.com/uzengo91/openzcode/releases/tag/v0.7.0",
         body: "New release",
         assets: [],
       });
+    process.env.OPENZCODE_LEGACY_UI = "1";
+    console.error = (...args) => {
+      errorLogs.push(args.join(" "));
+    };
 
     Module._load = function (request, parent, isMain) {
       if (request === "electron") return fakeElectron;
@@ -371,15 +385,32 @@ describe("packages/app updater & desktop packaging", () => {
       await readyCallback();
       assert.equal(typeof rpcHandler, "function");
 
+      const uiDistIndex = path.resolve(APP_DIR, "..", "ui", "dist", "index.html");
+      if (fs.existsSync(uiDistIndex)) {
+        assert.deepEqual(loadedFiles, [uiDistIndex]);
+        assert.equal(loadedUrls.length, 0);
+      } else {
+        assert.equal(loadedFiles.length, 0, "must never fall back to legacy renderer/index.html");
+        assert.equal(loadedUrls.length, 1);
+        assert.ok(loadedUrls[0].startsWith("data:text/html;charset=utf-8,"));
+        const decoded = decodeURIComponent(loadedUrls[0].slice("data:text/html;charset=utf-8,".length));
+        assert.match(decoded, /npm run build:ui/);
+        assert.match(decoded, /default-src 'none'/);
+        assert.ok(errorLogs.some((line) => line.includes("npm run build:ui")));
+      }
+
       const res = await rpcHandler({}, { method: "app/checkUpdate", params: {} });
       assert.equal(res.updateAvailable, true);
-      assert.equal(res.currentVersion, "0.5.0");
-      assert.equal(res.latestVersion, "0.6.0");
-      assert.equal(res.releaseUrl, "https://github.com/uzengo91/openzcode/releases/tag/v0.6.0");
+      assert.equal(res.currentVersion, "0.6.0");
+      assert.equal(res.latestVersion, "0.7.0");
+      assert.equal(res.releaseUrl, "https://github.com/uzengo91/openzcode/releases/tag/v0.7.0");
       assert.equal(managerRpcCalls, 0, "app/checkUpdate must be handled directly in main IPC");
     } finally {
       Module._load = origLoad;
       globalThis.fetch = origFetch;
+      console.error = origConsoleError;
+      if (origLegacyEnv === undefined) delete process.env.OPENZCODE_LEGACY_UI;
+      else process.env.OPENZCODE_LEGACY_UI = origLegacyEnv;
       if (cachedMain) require.cache[mainPath] = cachedMain;
       else delete require.cache[mainPath];
       if (cachedManager) require.cache[managerPath] = cachedManager;
