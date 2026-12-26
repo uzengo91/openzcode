@@ -108,6 +108,16 @@ class ChannelHub {
 
     /** @type {Map<string, Set<string>>} sessionId -> Set<"channel:chatId"> */
     this._sessionRoutes = new Map();
+    /** @type {Map<string, string>} interactionId -> sessionId */
+    this._interactionOwners = new Map();
+    /** @type {Map<string, Set<string>>} sessionId -> Set<interactionId> */
+    this._sessionInteractions = new Map();
+    /** @type {Set<string>} bounded LRU set of removed/cleared interactionIds */
+    this._staleInteractions = new Set();
+    this._staleInteractionsMax =
+      Number.isInteger(options.staleInteractionsMax) && options.staleInteractionsMax > 0
+        ? options.staleInteractionsMax
+        : DEFAULT_DEDUP_SIZE;
     /** @type {Map<string, { messageId: any, phase: string, lastText: string }>} */
     this._cardStates = new Map();
 
@@ -124,7 +134,7 @@ class ChannelHub {
     const prevOnInteraction = this.bridge.onInteraction;
     this.bridge.onProjection = (sessionId, snapshot, frame) => {
       if (typeof prevOnProjection === "function") prevOnProjection(sessionId, snapshot, frame);
-      this.handleProjection(sessionId, snapshot);
+      this.handleProjection(sessionId, snapshot, frame);
     };
     this.bridge.onInteraction = (sessionId, interaction, snapshot) => {
       if (typeof prevOnInteraction === "function") prevOnInteraction(sessionId, interaction, snapshot);
@@ -210,8 +220,98 @@ class ChannelHub {
     }
   }
 
-  handleProjection(sessionId, snapshot) {
-    if (!sessionId || !snapshot) return;
+  _markInteractionStale(interactionId) {
+    const id = String(interactionId || "").trim();
+    if (!id) return;
+    this._staleInteractions.delete(id);
+    this._staleInteractions.add(id);
+    while (this._staleInteractions.size > this._staleInteractionsMax) {
+      const oldest = this._staleInteractions.values().next().value;
+      this._staleInteractions.delete(oldest);
+    }
+  }
+
+  _recordInteractionOwner(sessionId, interactionId) {
+    const sid = String(sessionId || "").trim();
+    const id = String(interactionId || "").trim();
+    if (!sid || !id) return;
+    const prevOwner = this._interactionOwners.get(id);
+    if (prevOwner && prevOwner !== sid) {
+      const prevSet = this._sessionInteractions.get(prevOwner);
+      if (prevSet) {
+        prevSet.delete(id);
+        if (prevSet.size === 0) this._sessionInteractions.delete(prevOwner);
+      }
+    }
+    this._interactionOwners.set(id, sid);
+    this._staleInteractions.delete(id);
+    let set = this._sessionInteractions.get(sid);
+    if (!set) {
+      set = new Set();
+      this._sessionInteractions.set(sid, set);
+    }
+    set.add(id);
+  }
+
+  clearSessionInteractions(sessionId, { markStale = true } = {}) {
+    const sid = String(sessionId || "").trim();
+    if (!sid) return;
+    const set = this._sessionInteractions.get(sid);
+    if (!set) return;
+    for (const id of set) {
+      if (this._interactionOwners.get(id) === sid) {
+        this._interactionOwners.delete(id);
+      }
+      if (markStale) {
+        this._markInteractionStale(id);
+      }
+    }
+    this._sessionInteractions.delete(sid);
+  }
+
+  _syncInteractionOwners(sessionId, snapshot) {
+    const sid = String(sessionId || "").trim();
+    if (!sid || !snapshot || typeof snapshot !== "object") return;
+    if (snapshot.deleted === true) {
+      this.clearSessionInteractions(sid);
+      return;
+    }
+    if (!Array.isArray(snapshot.pendingInteractions)) {
+      return;
+    }
+    const activeIds = new Set();
+    for (const item of snapshot.pendingInteractions) {
+      if (!item || typeof item !== "object" || item.id === undefined || item.id === null) continue;
+      const id = String(item.id).trim();
+      if (!id) continue;
+      activeIds.add(id);
+      this._recordInteractionOwner(sid, id);
+    }
+    const prevSet = this._sessionInteractions.get(sid);
+    if (prevSet) {
+      for (const prevId of Array.from(prevSet)) {
+        if (!activeIds.has(prevId)) {
+          prevSet.delete(prevId);
+          if (this._interactionOwners.get(prevId) === sid) {
+            this._interactionOwners.delete(prevId);
+          }
+          this._markInteractionStale(prevId);
+        }
+      }
+      if (prevSet.size === 0) {
+        this._sessionInteractions.delete(sid);
+      }
+    }
+  }
+
+  handleProjection(sessionId, snapshot, frame) {
+    if (!sessionId) return;
+    if (!snapshot || snapshot.deleted === true || (frame && frame.type === "session_deleted")) {
+      this.clearSessionInteractions(sessionId);
+      return;
+    }
+    // Sync ownership before checking routes so background/unrouted sessions remain isolated.
+    this._syncInteractionOwners(sessionId, snapshot);
     const routes = this._sessionRoutes.get(sessionId);
     if (!routes || routes.size === 0) return;
     this.throttler.push(sessionId, snapshot);
@@ -261,6 +361,7 @@ class ChannelHub {
 
   async handleInteraction(sessionId, interaction) {
     if (!sessionId || !interaction || !interaction.id) return;
+    this._recordInteractionOwner(sessionId, interaction.id);
     const routes = this._sessionRoutes.get(sessionId);
     if (!routes || routes.size === 0) return;
 
@@ -280,33 +381,79 @@ class ChannelHub {
     }
   }
 
-  _resolveInteractionTarget(channel, chatId, interactionId) {
+  _resolveInteractionTarget(channel, chatId, interactionId, hintSessionId = "") {
     const activeSid = this.authStore.getActiveSession(channel, chatId);
+    const id = String(interactionId || "").trim();
+
+    // 1. Check authoritative local ownership table first (zero bridge calls on reject).
+    if (this._interactionOwners.has(id)) {
+      const ownerSid = this._interactionOwners.get(id);
+      if (ownerSid !== activeSid) {
+        return {
+          sessionId: null,
+          interaction: null,
+          ownerSessionId: ownerSid,
+          error: "cross_session_interaction",
+        };
+      }
+      const snap = this.bridge.getCachedSnapshot(activeSid);
+      const found =
+        snap && Array.isArray(snap.pendingInteractions)
+          ? snap.pendingInteractions.find((x) => x && String(x.id).trim() === id)
+          : null;
+      return { sessionId: activeSid, interaction: found || null };
+    }
+
+    // 2. Reject interactions already observed as removed/cleared in prior projections.
+    if (this._staleInteractions.has(id)) {
+      return {
+        sessionId: null,
+        interaction: null,
+        error: "interaction_expired",
+      };
+    }
+
+    // 3. Respect an explicit sessionId hint on button callbacks when it differs from activeSid.
+    const hint = typeof hintSessionId === "string" ? hintSessionId.trim() : "";
+    if (hint && hint !== activeSid) {
+      return {
+        sessionId: null,
+        interaction: null,
+        ownerSessionId: hint,
+        error: "cross_session_interaction",
+      };
+    }
+
+    // 4. Cold-start / unrecorded ownership fallback: check active session snapshot first.
     if (activeSid) {
       const snap = this.bridge.getCachedSnapshot(activeSid);
       const found =
         snap && Array.isArray(snap.pendingInteractions)
-          ? snap.pendingInteractions.find((x) => x && String(x.id) === String(interactionId))
+          ? snap.pendingInteractions.find((x) => x && String(x.id).trim() === id)
           : null;
       if (found) {
         return { sessionId: activeSid, interaction: found };
       }
     }
 
-    const ownerSid = this.bridge.findSessionByInteractionId(interactionId);
-    if (ownerSid && this._isSessionRoutedToChat(ownerSid, channel, chatId)) {
-      const snap = this.bridge.getCachedSnapshot(ownerSid);
-      const found =
-        snap && Array.isArray(snap.pendingInteractions)
-          ? snap.pendingInteractions.find((x) => x && String(x.id) === String(interactionId))
-          : null;
-      return { sessionId: ownerSid, interaction: found };
+    // 5. Cold-start cross-session guard via bridge snapshot cache.
+    const cachedOwnerSid =
+      typeof this.bridge.findSessionByInteractionId === "function"
+        ? this.bridge.findSessionByInteractionId(id)
+        : null;
+    if (cachedOwnerSid && cachedOwnerSid !== activeSid) {
+      return {
+        sessionId: null,
+        interaction: null,
+        ownerSessionId: cachedOwnerSid,
+        error: "cross_session_interaction",
+      };
     }
 
     if (activeSid) {
       return { sessionId: activeSid, interaction: null };
     }
-    return { sessionId: null, interaction: null };
+    return { sessionId: null, interaction: null, error: "no_session" };
   }
 
   async _handleInteractionAction(channel, chatId, action, sendReply) {
@@ -317,7 +464,26 @@ class ChannelHub {
       return { ok: false, authorized: true, error: "missing_interaction_id", reply };
     }
 
-    const resolved = this._resolveInteractionTarget(channel, chatId, interactionId);
+    const hintSessionId =
+      action && typeof action.sessionId === "string" ? action.sessionId.trim() : "";
+    const resolved = this._resolveInteractionTarget(channel, chatId, interactionId, hintSessionId);
+    if (resolved.error === "cross_session_interaction" && resolved.ownerSessionId) {
+      const shortOwner = resolved.ownerSessionId.slice(0, 8);
+      const reply = `该审批/交互 (${interactionId}) 属于另一个会话 (${shortOwner})，请先发送 /switch ${resolved.ownerSessionId} 切换后再操作。`;
+      await sendReply(reply);
+      return {
+        ok: false,
+        authorized: true,
+        error: "cross_session_interaction",
+        ownerSessionId: resolved.ownerSessionId,
+        reply,
+      };
+    }
+    if (resolved.error === "interaction_expired") {
+      const reply = `该审批/交互 (${interactionId}) 已失效或已处理，请勿重复操作。`;
+      await sendReply(reply);
+      return { ok: false, authorized: true, error: "interaction_expired", reply };
+    }
     if (!resolved.sessionId) {
       const reply = "未找到关联的会话，请先 /switch <sessionId>。";
       await sendReply(reply);
@@ -633,6 +799,9 @@ class ChannelHub {
   dispose() {
     this.throttler.dispose();
     this._deduper.clear();
+    this._interactionOwners.clear();
+    this._sessionInteractions.clear();
+    this._staleInteractions.clear();
   }
 }
 

@@ -443,6 +443,32 @@ class ChannelAuthStore {
     return Array.from(this.bindings.values()).map((b) => ({ ...b }));
   }
 
+  /**
+   * Return a sanitized status summary suitable for admin/UI inspection.
+   * Never exposes pairing code plaintext or SHA-256 digests.
+   */
+  getStatus() {
+    this._pruneExpired(this.now());
+    const bindings = Array.from(this.bindings.values()).map((b) => {
+      const sessionId = this.sessions.get(chatKey(b.channel, b.chatId));
+      const entry = {
+        channel: b.channel,
+        userId: b.userId,
+        chatId: b.chatId,
+        boundAt: typeof b.pairedAt === "number" && Number.isFinite(b.pairedAt) ? b.pairedAt : 0,
+      };
+      if (sessionId) {
+        entry.sessionId = sessionId;
+      }
+      return entry;
+    });
+    return {
+      bindingCount: bindings.length,
+      bindings,
+      activePairingCount: this._pairingCodes.length,
+    };
+  }
+
   getSessionRoutes() {
     const routes = [];
     for (const [k, sessionId] of this.sessions.entries()) {
