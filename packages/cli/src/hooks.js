@@ -28,7 +28,7 @@ function parseBinding(file, content) {
   const lines = (content || "").split(/\r?\n/).slice(0, 5);
   for (const line of lines) {
     const t = line.trim();
-    if (!t || t.startsWith("#!") || t.startsWith("//")) continue;
+    if (!t || t.startsWith("#!")) continue;
     const m = /^[/#]+\s*openzcode-hook:\s*(\w+)(?:\s+(\S+))?/.exec(t);
     if (m) {
       if (!EVENTS.includes(m[1])) return null;
