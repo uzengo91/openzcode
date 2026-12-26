@@ -17,7 +17,8 @@ export type ModalId =
   | "automations"
   | "marketplace"
   | "memory"
-  | "hooks";
+  | "hooks"
+  | "remote";
 
 export interface EngineStatus {
   state: "starting" | "ready" | "restarting" | "crashed" | "stopped" | "error" | "disconnected";
@@ -251,3 +252,51 @@ export type ExtendedProjectionSnapshot = ProjectionSnapshot & {
   queue: QueueItem[];
   todos: TodoItem[];
 };
+
+export interface RemoteWorkspaceEntry {
+  workspaceKey: string;
+  workspaceIdentity: string;
+  kind: "ssh" | "wsl" | "docker" | string;
+  workspacePath: string;
+  remote?: Record<string, unknown> | null;
+  ready: boolean;
+}
+
+export interface RemoteListResult {
+  enabled: boolean;
+  workspaces: RemoteWorkspaceEntry[];
+}
+
+export interface ChannelBindingSummary {
+  channel: string;
+  maskedUserId: string;
+  maskedChatId: string;
+  sessionIdShort?: string;
+  boundAt: number | null;
+}
+
+export interface ChannelStatusResult {
+  bindingCount: number;
+  bindings: ChannelBindingSummary[];
+  activePairingCount: number;
+}
+
+export interface ChannelPairingResult {
+  code: string;
+  expiresAt: number;
+  ttlMs: number;
+  maxAttempts?: number;
+  channel?: string | null;
+}
+
+export interface UpdateCheckResult {
+  updateAvailable: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  tagName?: string;
+  releaseUrl: string | null;
+  blockedUnsafeUrl: boolean;
+  notes?: string;
+  error?: string;
+}
+

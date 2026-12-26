@@ -1,5 +1,9 @@
 import {
+  APP_CONTROL_METHOD_SET,
+  LOCAL_PLATFORM_METHODS,
   applyProjectionFrame,
+  isChannelsControlMethod,
+  isRemoteControlMethod,
   type ProjectionFrame,
   type ProjectionSnapshot,
   type SubscribeProfile,
@@ -14,8 +18,8 @@ export type ClientEventMap = {
   "session/event": { sessionId: string; event: Record<string, unknown> };
   "mcp/status": Record<string, unknown>;
   "automation/status": Record<string, unknown>;
-  "terminal/data": { terminalId: string; data: string };
-  "terminal/exit": { terminalId: string; code: number | null; signal: string | null };
+  [LOCAL_PLATFORM_METHODS.TERMINAL_DATA]: { terminalId: string; data: string };
+  [LOCAL_PLATFORM_METHODS.TERMINAL_EXIT]: { terminalId: string; code: number | null; signal: string | null };
   "engine/log": { message?: string; workspace?: string; stream?: string };
   "engine/status": EngineStatus;
   connection: { connected: boolean; mode: TransportMode; attempt: number; error?: string };
@@ -59,16 +63,24 @@ interface ActiveSubscription {
   subscriptionId?: string;
 }
 
+export interface SubscribeTopicOptions {
+  profile?: SubscribeProfile;
+  /** When true, subscription failure drops the topic cleanly without throwing or retrying on reconnect. */
+  optional?: boolean;
+}
+
 export interface OpenZCodeClient {
   readonly mode: TransportMode;
   readonly token: string | null;
   connect(): void;
   disconnect(): void;
   invoke<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
-  subscribeTopic(topic: string, options?: { profile?: SubscribeProfile }): Promise<ProjectionSnapshot | null>;
+  subscribeTopic(topic: string, options?: SubscribeTopicOptions): Promise<ProjectionSnapshot | null>;
   unsubscribeTopic(topic: string): Promise<void>;
   getSnapshot(topic: string): ProjectionSnapshot | null;
   clearSnapshot(topic: string): void;
+  setActiveWorkspaceKey?(workspaceKey: string | null): void;
+  getActiveWorkspaceKey?(): string | null;
   handleProjectionFrame(frame: ProjectionFrame): { status: "applied" | "ignored_stale" | "need_resync"; snapshot: ProjectionSnapshot | null };
   on<K extends ClientEventName>(event: K, listener: (payload: ClientEventMap[K]) => void): Unsubscribe;
   getHealth(): Promise<{ ok: boolean }>;
@@ -81,8 +93,8 @@ const NOTIFICATION_EVENTS = new Set<string>([
   "session/event",
   "mcp/status",
   "automation/status",
-  "terminal/data",
-  "terminal/exit",
+  LOCAL_PLATFORM_METHODS.TERMINAL_DATA,
+  LOCAL_PLATFORM_METHODS.TERMINAL_EXIT,
   "engine/log",
   "engine/status",
 ]);
@@ -143,35 +155,38 @@ export function computeReconnectDelayMs(
   return Math.min(maxDelayMs, baseDelayMs * Math.pow(2, exp));
 }
 
+function toCodedError(err: unknown, fallbackMessage: string): Error {
+  const rec = err && typeof err === "object" ? (err as Record<string, unknown>) : null;
+  const message =
+    typeof err === "string"
+      ? err
+      : rec && typeof rec.message === "string"
+        ? rec.message
+        : fallbackMessage;
+  const out = new Error(message) as Error & { code?: unknown };
+  if (rec) {
+    const dataRec =
+      rec.data && typeof rec.data === "object" ? (rec.data as Record<string, unknown>) : null;
+    if (dataRec && "code" in dataRec && dataRec.code !== undefined) {
+      out.code = dataRec.code;
+    } else if ("code" in rec && rec.code !== undefined) {
+      out.code = rec.code;
+    }
+  }
+  return out;
+}
+
 function unwrapRpcResponse<T>(data: unknown): T {
   if (data && typeof data === "object") {
     const rec = data as Record<string, unknown>;
     if (rec.ok === false) {
-      const err = rec.error as Record<string, unknown> | string | undefined;
-      const message =
-        typeof err === "string"
-          ? err
-          : err && typeof err.message === "string"
-            ? err.message
-            : "RPC request failed";
-      const e = new Error(message) as Error & { code?: unknown };
-      if (err && typeof err === "object" && "code" in err) {
-        e.code = err.code;
-      }
-      throw e;
+      throw toCodedError(rec.error, "RPC request failed");
     }
     if (rec.ok === true && "result" in rec) {
       return rec.result as T;
     }
     if ("error" in rec && rec.error) {
-      const err = rec.error as Record<string, unknown> | string;
-      const message =
-        typeof err === "string"
-          ? err
-          : typeof err.message === "string"
-            ? err.message
-            : "RPC error";
-      throw new Error(message);
+      throw toCodedError(rec.error, "RPC error");
     }
     if ("result" in rec && "jsonrpc" in rec) {
       return rec.result as T;
@@ -272,11 +287,24 @@ export function createOpenZCodeClient(options: OpenZCodeClientOptions = {}): Ope
   let reconnectAttempt = 0;
   let manuallyClosed = false;
   let connected = mode === "electron";
+  let activeWorkspaceKey: string | null = null;
   let nextRpcId = 1;
   const pendingWsRpc = new Map<
     number,
     { resolve: (value: unknown) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
   >();
+
+  function workspaceRoutingField(method: string): Record<string, string> {
+    if (!activeWorkspaceKey) return {};
+    if (
+      isRemoteControlMethod(method) ||
+      isChannelsControlMethod(method) ||
+      APP_CONTROL_METHOD_SET.has(method)
+    ) {
+      return {};
+    }
+    return { workspaceKey: activeWorkspaceKey };
+  }
 
   function emit<K extends ClientEventName>(event: K, payload: ClientEventMap[K]): void {
     const set = listeners.get(event);
@@ -322,7 +350,7 @@ export function createOpenZCodeClient(options: OpenZCodeClientOptions = {}): Ope
     const res = await fetchImpl(url, {
       method: "POST",
       headers: authHeaders(),
-      body: JSON.stringify({ method, params }),
+      body: JSON.stringify({ method, params, ...workspaceRoutingField(method) }),
     });
     const text = await res.text();
     let parsed: unknown = null;
@@ -361,7 +389,7 @@ export function createOpenZCodeClient(options: OpenZCodeClientOptions = {}): Ope
         timer,
       });
       try {
-        ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params, ...workspaceRoutingField(method) }));
       } catch (err) {
         clearTimeout(timer);
         pendingWsRpc.delete(id);
@@ -464,11 +492,11 @@ export function createOpenZCodeClient(options: OpenZCodeClientOptions = {}): Ope
       case "automation/status":
         emit("automation/status", (params as Record<string, unknown>) || {});
         break;
-      case "terminal/data":
-        emit("terminal/data", params as ClientEventMap["terminal/data"]);
+      case LOCAL_PLATFORM_METHODS.TERMINAL_DATA:
+        emit(LOCAL_PLATFORM_METHODS.TERMINAL_DATA, params as ClientEventMap[typeof LOCAL_PLATFORM_METHODS.TERMINAL_DATA]);
         break;
-      case "terminal/exit":
-        emit("terminal/exit", params as ClientEventMap["terminal/exit"]);
+      case LOCAL_PLATFORM_METHODS.TERMINAL_EXIT:
+        emit(LOCAL_PLATFORM_METHODS.TERMINAL_EXIT, params as ClientEventMap[typeof LOCAL_PLATFORM_METHODS.TERMINAL_EXIT]);
         break;
       case "engine/log":
         emit("engine/log", (params as ClientEventMap["engine/log"]) || {});
@@ -561,14 +589,7 @@ export function createOpenZCodeClient(options: OpenZCodeClientOptions = {}): Ope
         pendingWsRpc.delete(rec.id);
         clearTimeout(pending.timer);
         if (rec.error) {
-          const err = rec.error as Record<string, unknown> | string;
-          const message =
-            typeof err === "string"
-              ? err
-              : typeof err.message === "string"
-                ? err.message
-                : "WebSocket RPC error";
-          pending.reject(new Error(message));
+          pending.reject(toCodedError(rec.error, "WebSocket RPC error"));
         } else {
           pending.resolve(rec.result);
         }
@@ -626,12 +647,12 @@ export function createOpenZCodeClient(options: OpenZCodeClientOptions = {}): Ope
     }
     if (bridge.onTerminalData) {
       bridgeCleanups.push(
-        bridge.onTerminalData((payload) => handleNotification("terminal/data", payload))
+        bridge.onTerminalData((payload) => handleNotification(LOCAL_PLATFORM_METHODS.TERMINAL_DATA, payload))
       );
     }
     if (bridge.onTerminalExit) {
       bridgeCleanups.push(
-        bridge.onTerminalExit((payload) => handleNotification("terminal/exit", payload))
+        bridge.onTerminalExit((payload) => handleNotification(LOCAL_PLATFORM_METHODS.TERMINAL_EXIT, payload))
       );
     }
   }
@@ -675,16 +696,29 @@ export function createOpenZCodeClient(options: OpenZCodeClientOptions = {}): Ope
 
   async function subscribeTopic(
     topic: string,
-    subOpts?: { profile?: SubscribeProfile }
+    subOpts?: SubscribeTopicOptions
   ): Promise<ProjectionSnapshot | null> {
     const profile: SubscribeProfile =
       subOpts?.profile ?? (mode === "electron" ? "desktop-continuous" : "web-remote-replayable");
     const entry: ActiveSubscription = { topic, profile };
     activeSubs.set(topic, entry);
 
+    let failed = false;
     const res = await invoke<Record<string, unknown>>("v2/subscribe", { topic, profile }).catch(
-      () => null
+      () => {
+        failed = true;
+        return null;
+      }
     );
+    if (failed && subOpts?.optional) {
+      if (activeSubs.get(topic) === entry) {
+        activeSubs.delete(topic);
+      }
+      return null;
+    }
+    if (activeSubs.get(topic) !== entry) {
+      return null;
+    }
     if (res && typeof res.subscriptionId === "string") {
       entry.subscriptionId = res.subscriptionId;
     }
@@ -716,7 +750,7 @@ export function createOpenZCodeClient(options: OpenZCodeClientOptions = {}): Ope
 
   async function getInfo(): Promise<Record<string, unknown>> {
     if (mode === "electron") {
-      return invoke<Record<string, unknown>>("app/state");
+      return invoke<Record<string, unknown>>(LOCAL_PLATFORM_METHODS.APP_STATE);
     }
     if (!fetchImpl) throw new Error("fetch unavailable");
     const res = await fetchImpl(`${baseUrl}/api/info`, { headers: authHeaders() });
@@ -736,6 +770,10 @@ export function createOpenZCodeClient(options: OpenZCodeClientOptions = {}): Ope
     clearSnapshot: (topic: string) => {
       snapshots.delete(topic);
     },
+    setActiveWorkspaceKey: (wsKey: string | null) => {
+      activeWorkspaceKey = typeof wsKey === "string" && wsKey.trim() ? wsKey.trim() : null;
+    },
+    getActiveWorkspaceKey: () => activeWorkspaceKey,
     handleProjectionFrame,
     on,
     getHealth,

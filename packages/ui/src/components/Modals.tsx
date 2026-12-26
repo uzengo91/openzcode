@@ -1,5 +1,18 @@
 import React, { useEffect, useState } from "react";
-import type { Mode } from "../lib/shared";
+import {
+  APP_CONTROL_METHODS,
+  CHANNELS_CONTROL_METHODS,
+  type Mode,
+} from "../lib/shared";
+import {
+  classifyChannelsError,
+  classifyUpdateError,
+  formatCountdown,
+  normalizePairingResult,
+  normalizeUpdateResult,
+  sanitizeChannelStatus,
+  type ClassifiedControlError,
+} from "../lib/controls";
 import type { OpenZCodeClient } from "../transport/client";
 import { usePlatformStore } from "../store/platform";
 import { useSessionStore } from "../store/session";
@@ -7,14 +20,18 @@ import { useWorkbenchStore } from "../store/workbench";
 import type {
   AutomationEntry,
   AutomationRunEntry,
+  ChannelPairingResult,
+  ChannelStatusResult,
   HookEntry,
   MarketplaceGroup,
   McpServerEntry,
   MemoryEntry,
   ProviderEntry,
   SkillEntry,
+  UpdateCheckResult,
 } from "../types";
-import { IconClose, IconRefresh } from "./Icons";
+import { IconClose, IconCopy, IconGlobe, IconRefresh } from "./Icons";
+import { RemoteWorkspacesModal } from "./RemoteWorkspacesModal";
 
 interface ModalsProps {
   client: OpenZCodeClient;
@@ -38,6 +55,7 @@ const SettingsModal: React.FC<{ client: OpenZCodeClient; onClose: () => void }> 
   const switchMode = useSessionStore((s) => s.switchMode);
   const sandboxStatus = usePlatformStore((s) => s.sandboxStatus);
   const refreshSandboxStatus = usePlatformStore((s) => s.refreshSandboxStatus);
+  const setActiveModal = useWorkbenchStore((s) => s.setActiveModal);
   const pushToast = useWorkbenchStore((s) => s.pushToast);
 
   const [mcpList, setMcpList] = useState<McpServerEntry[]>([]);
@@ -58,6 +76,18 @@ const SettingsModal: React.FC<{ client: OpenZCodeClient; onClose: () => void }> 
   const [mcpHeaders, setMcpHeaders] = useState("");
   const [mcpMsg, setMcpMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
+  const [channelStatus, setChannelStatus] = useState<ChannelStatusResult | null>(null);
+  const [channelLoading, setChannelLoading] = useState(false);
+  const [channelError, setChannelError] = useState<ClassifiedControlError | null>(null);
+  const [pairChannel, setPairChannel] = useState("");
+  const [pairingLoading, setPairingLoading] = useState(false);
+  const [pairingResult, setPairingResult] = useState<ChannelPairingResult | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateError, setUpdateError] = useState<ClassifiedControlError | null>(null);
+
   const loadExtensions = async () => {
     const [mcp, skills] = await Promise.all([
       client.invoke<McpServerEntry[]>("mcp/list").catch(() => []),
@@ -67,11 +97,70 @@ const SettingsModal: React.FC<{ client: OpenZCodeClient; onClose: () => void }> 
     setSkillsList(Array.isArray(skills) ? skills : []);
   };
 
+  const loadChannelStatus = async () => {
+    setChannelLoading(true);
+    try {
+      const raw = await client.invoke<unknown>(CHANNELS_CONTROL_METHODS.CHANNELS_STATUS, {});
+      setChannelStatus(sanitizeChannelStatus(raw));
+      setChannelError(null);
+    } catch (err) {
+      setChannelError(classifyChannelsError(err));
+    } finally {
+      setChannelLoading(false);
+    }
+  };
+
+  const handleGeneratePairingCode = async () => {
+    setPairingLoading(true);
+    try {
+      const params: Record<string, unknown> = {};
+      if (pairChannel) params.channel = pairChannel;
+      const raw = await client.invoke<unknown>(CHANNELS_CONTROL_METHODS.CHANNELS_PAIR, params);
+      const normalized = normalizePairingResult(raw, Date.now());
+      if (!normalized) {
+        setChannelError({ kind: "error", message: "服务端未返回有效配对码" });
+      } else {
+        setPairingResult(normalized);
+        setNowMs(Date.now());
+        setChannelError(null);
+        void loadChannelStatus();
+      }
+    } catch (err) {
+      setChannelError(classifyChannelsError(err));
+    } finally {
+      setPairingLoading(false);
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    setUpdateChecking(true);
+    setUpdateError(null);
+    try {
+      const raw = await client.invoke<unknown>(APP_CONTROL_METHODS.APP_CHECK_UPDATE, {});
+      setUpdateResult(normalizeUpdateResult(raw));
+    } catch (err) {
+      setUpdateResult(null);
+      setUpdateError(classifyUpdateError(err, client.mode));
+    } finally {
+      setUpdateChecking(false);
+    }
+  };
+
   useEffect(() => {
     void refreshConfig(client);
     void refreshSandboxStatus(client);
     void loadExtensions();
+    void loadChannelStatus();
   }, [client]);
+
+  useEffect(() => {
+    if (!pairingResult) return;
+    if (pairingResult.expiresAt <= Date.now()) return;
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [pairingResult]);
 
   const fillProvider = (p: ProviderEntry | null) => {
     setEditId(p?.id ?? null);
@@ -438,6 +527,234 @@ const SettingsModal: React.FC<{ client: OpenZCodeClient; onClose: () => void }> 
               </div>
             ))
           )}
+        </section>
+
+        <section className="modal-section" data-testid="settings-remote-section">
+          <h3>远程工作区 Remote Workspaces</h3>
+          <div className="list-row control-footer-row">
+            <span className="muted" style={{ flex: "1 1 200px", minWidth: 0 }}>
+              通过 SSH / WSL / Docker 连接远程工作区（服务端需启用 <code className="md-inline-code">--allow-remote</code>）
+            </span>
+            <button
+              type="button"
+              className="btn sm"
+              data-testid="settings-open-remote-btn"
+              onClick={() => setActiveModal("remote")}
+            >
+              <IconGlobe size={13} />
+              <span>管理远程工作区</span>
+            </button>
+          </div>
+        </section>
+
+        <section className="modal-section" data-testid="settings-channels-section">
+          <h3>
+            <span>Bot 频道 Channels</span>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => void loadChannelStatus()}
+              disabled={channelLoading}
+              title="刷新频道状态"
+              aria-label="刷新频道状态"
+            >
+              <IconRefresh size={13} />
+            </button>
+          </h3>
+
+          {channelError && (
+            <div
+              className={`inline-banner ${channelError.kind === "unsupported" ? "info" : "warn"}`}
+              role="status"
+              data-testid="channels-error-banner"
+            >
+              {channelError.message}
+            </div>
+          )}
+
+          {channelStatus && (
+            <div className="form-card" data-testid="channels-status-card">
+              <div className="control-footer-row">
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  <span className="badge tabular">已绑定 {channelStatus.bindingCount}</span>
+                  <span className="badge tabular">活跃配对码 {channelStatus.activePairingCount}</span>
+                </div>
+                <span className="faint" style={{ fontSize: 11 }}>已脱敏展示，不包含 token 或摘要</span>
+              </div>
+
+              {channelStatus.bindings.length === 0 ? (
+                <div className="faint" style={{ fontSize: 11.5 }}>暂无已绑定 Bot 会话</div>
+              ) : (
+                channelStatus.bindings.map((b, idx) => (
+                  <div key={`${b.channel}:${idx}`} className="list-row remote-ws-row">
+                    <span className="badge mono blue">{b.channel}</span>
+                    <span className="mono muted" style={{ fontSize: 11.5 }}>
+                      user: {b.maskedUserId}
+                    </span>
+                    <span className="mono muted" style={{ fontSize: 11.5 }}>
+                      chat: {b.maskedChatId}
+                    </span>
+                    {b.sessionIdShort && (
+                      <span className="faint mono" style={{ fontSize: 11 }}>
+                        session: {b.sessionIdShort}
+                      </span>
+                    )}
+                    {b.boundAt ? (
+                      <span className="faint tabular" style={{ fontSize: 11, marginLeft: "auto" }}>
+                        {new Date(b.boundAt).toISOString().slice(0, 16).replace("T", " ")}
+                      </span>
+                    ) : null}
+                  </div>
+                ))
+              )}
+
+              <div className="channel-controls-row">
+                <select
+                  aria-label="选择配对频道"
+                  value={pairChannel}
+                  onChange={(e) => setPairChannel(e.target.value)}
+                  disabled={pairingLoading}
+                >
+                  <option value="">全部平台</option>
+                  <option value="telegram">Telegram</option>
+                  <option value="feishu">Feishu / 飞书</option>
+                  <option value="wechat">WeChat / 微信</option>
+                </select>
+                <button
+                  type="button"
+                  className="btn primary sm"
+                  data-testid="channels-pair-btn"
+                  disabled={pairingLoading}
+                  onClick={() => void handleGeneratePairingCode()}
+                >
+                  {pairingLoading ? "生成中…" : "生成配对码"}
+                </button>
+              </div>
+
+              {pairingResult && (() => {
+                const remainingMs = pairingResult.expiresAt - nowMs;
+                const expired = remainingMs <= 0;
+                return (
+                  <div
+                    className={`pair-code-box ${expired ? "expired" : ""}`}
+                    data-testid="channels-pair-code"
+                  >
+                    <span className="pair-code-value">{expired ? "••••••" : pairingResult.code}</span>
+                    <span className={`badge tabular ${expired ? "yellow" : "green"}`}>
+                      {expired ? "已过期" : `剩余 ${formatCountdown(remainingMs)}`}
+                    </span>
+                    {pairingResult.channel && (
+                      <span className="badge mono">{pairingResult.channel}</span>
+                    )}
+                    {!expired && (
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        onClick={() => {
+                          if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                            navigator.clipboard.writeText(pairingResult.code).then(
+                              () => pushToast("配对码已复制", "success"),
+                              () => pushToast("请手动选中复制配对码", "info")
+                            );
+                          } else {
+                            pushToast("请手动选中复制配对码", "info");
+                          }
+                        }}
+                      >
+                        <IconCopy size={12} /> 复制
+                      </button>
+                    )}
+                    <div className="faint" style={{ width: "100%", fontSize: 11 }}>
+                      {expired ? (
+                        "一次性配对码已过期，请重新生成。"
+                      ) : (
+                        <>
+                          请在 Bot 对话中发送{" "}
+                          <code className="md-inline-code">/pair {pairingResult.code}</code>{" "}
+                          完成绑定（一次性有效）。
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+
+          {!channelStatus && !channelError && (
+            <div className="faint" style={{ fontSize: 11.5 }}>
+              {channelLoading ? "正在读取频道状态…" : "点击刷新获取 Bot 频道状态。"}
+            </div>
+          )}
+        </section>
+
+        <section className="modal-section" data-testid="settings-update-section">
+          <h3>版本更新 Updates</h3>
+          <div className="form-card">
+            <div className="control-footer-row">
+              <span className="muted" style={{ fontSize: 12 }}>
+                检查 OpenZCode Desktop 最新发布版本（仅信任 HTTPS 官方链接）
+              </span>
+              <button
+                type="button"
+                className="btn sm"
+                data-testid="check-update-btn"
+                disabled={updateChecking}
+                onClick={() => void handleCheckUpdate()}
+              >
+                <IconRefresh size={12} />
+                <span>{updateChecking ? "检查中…" : "检查更新"}</span>
+              </button>
+            </div>
+
+            {updateError && (
+              <div
+                className={`inline-banner ${updateError.kind === "unsupported" ? "info" : "warn"}`}
+                role="status"
+                data-testid="update-error-banner"
+              >
+                {updateError.message}
+              </div>
+            )}
+
+            {updateResult && (
+              <div className="update-result-row" data-testid="update-result">
+                {updateResult.error ? (
+                  <div className="inline-banner warn" role="status" style={{ width: "100%" }}>
+                    检查更新未完成：{updateResult.error}
+                  </div>
+                ) : updateResult.updateAvailable ? (
+                  <>
+                    <span className="badge blue">发现新版本</span>
+                    <span className="mono" style={{ fontSize: 12 }}>
+                      {updateResult.currentVersion ? `v${updateResult.currentVersion}` : "当前版本"} →{" "}
+                      {updateResult.tagName || (updateResult.latestVersion ? `v${updateResult.latestVersion}` : "最新版")}
+                    </span>
+                    {updateResult.releaseUrl ? (
+                      <a
+                        href={updateResult.releaseUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn primary sm"
+                        data-testid="update-release-link"
+                      >
+                        前往 HTTPS 发布页
+                      </a>
+                    ) : updateResult.blockedUnsafeUrl ? (
+                      <span className="badge yellow">已拦截非 HTTPS 发布链接</span>
+                    ) : null}
+                  </>
+                ) : (
+                  <div className="inline-banner success" style={{ width: "100%" }}>
+                    <span>
+                      已是最新版本
+                      {updateResult.currentVersion ? ` (v${updateResult.currentVersion})` : ""}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </section>
 
         <div className="faint mono" style={{ fontSize: 11 }}>
@@ -939,6 +1256,7 @@ export const Modals: React.FC<ModalsProps> = ({ client }) => {
       {activeModal === "marketplace" && <MarketplaceModal client={client} onClose={close} />}
       {activeModal === "memory" && <MemoryModal client={client} onClose={close} />}
       {activeModal === "hooks" && <HooksModal client={client} onClose={close} />}
+      {activeModal === "remote" && <RemoteWorkspacesModal client={client} onClose={close} />}
     </div>
   );
 };
