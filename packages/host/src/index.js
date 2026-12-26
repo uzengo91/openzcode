@@ -9,6 +9,7 @@ const terminalService = require("./terminal-service");
 const remoteScope = require("./remote/remote-scope");
 const remoteHandle = require("./remote/remote-handle");
 const remotePlatform = require("./remote/remote-platform");
+const remoteTerminal = require("./remote/remote-terminal");
 
 module.exports = {
   ...rpcClient,
@@ -23,4 +24,5 @@ module.exports = {
   buildRemoteSpawnSpec: remoteScope.buildRemoteSpawnSpec,
   RemoteRuntimeHandle: remoteHandle.RemoteRuntimeHandle,
   createRemotePlatformService: remotePlatform.createRemotePlatformService,
+  RemoteTerminalManager: remoteTerminal.RemoteTerminalManager,
 };

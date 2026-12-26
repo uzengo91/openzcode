@@ -377,6 +377,13 @@ function parseWorkspaceScope(input) {
     if (typeof input.workspaceIdentity === "string" && input.workspaceIdentity.trim()) {
       assertNoControlChars(input.workspaceIdentity, "Workspace identity");
       identity = input.workspaceIdentity.trim();
+      if (isRemoteUri(identity)) {
+        throw makeCodedError(
+          `Local workspace scope cannot use a remote URI scheme in workspaceIdentity: ${identity}`,
+          "INVALID_REMOTE_SCOPE",
+          { rpcCode: -32602 }
+        );
+      }
     }
     return {
       kind: "local",

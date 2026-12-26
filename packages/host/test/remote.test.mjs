@@ -10,13 +10,14 @@ const require = createRequire(import.meta.url);
 const shared = require("../../shared");
 const host = require("../src/index.js");
 
-const { TOPICS, workspaceKey: computeWorkspaceKey } = shared;
+const { TOPICS, PLATFORM_METHODS, workspaceKey: computeWorkspaceKey } = shared;
 const {
   parseWorkspaceScope,
   formatWorkspaceScope,
   quotePosixArg,
   buildRemoteSpawnSpec,
   RemoteRuntimeHandle,
+  RemoteTerminalManager,
   WorkspaceProcessPool,
   RuntimeHandle,
   createRemotePlatformService,
@@ -421,6 +422,31 @@ test("remote-scope: blocks option injection, newlines, space injection, '..' tra
   }
 });
 
+test("remote-scope: rejects local scope spoofing ssh://, wsl://, or docker:// in workspaceIdentity", () => {
+  const spoofed = [
+    { kind: "local", workspacePath: "/tmp/demo/app", workspaceIdentity: "ssh://alice@devbox/srv/app" },
+    { kind: "local", workspacePath: "/tmp/demo/app", workspaceIdentity: "SSH://DEVBOX/srv/app" },
+    { kind: "local", workspacePath: "/tmp/demo/app", workspaceIdentity: "  wsl://Ubuntu-22.04/srv/app  " },
+    { kind: "local", workspacePath: "/tmp/demo/app", workspaceIdentity: "WsL://Ubuntu/app" },
+    { kind: "local", workspacePath: "/tmp/demo/app", workspaceIdentity: "docker://ctr-1/srv/app" },
+    { kind: "local", workspacePath: "/tmp/demo/app", workspaceIdentity: "DOCKER://ctr-1/srv/app" },
+    { workspacePath: "/tmp/demo/app", workspaceIdentity: "ssh://dev/app" },
+    { workspacePath: "/tmp/demo/app", workspaceIdentity: "wsl://Ubuntu/app" },
+    { workspacePath: "/tmp/demo/app", workspaceIdentity: "docker://box/app" },
+    { kind: "local", workspacePath: "/tmp/demo/app", workspaceIdentity: "ssh://" },
+    { kind: "local", workspacePath: "/tmp/demo/app", workspaceIdentity: "wsl://" },
+    { kind: "local", workspacePath: "/tmp/demo/app", workspaceIdentity: "docker://" },
+  ];
+
+  for (const bad of spoofed) {
+    assert.throws(
+      () => parseWorkspaceScope(bad),
+      (err) => err && err.code === "INVALID_REMOTE_SCOPE" && err.rpcCode === -32602,
+      `Expected INVALID_REMOTE_SCOPE (-32602) for ${JSON.stringify(bad)}`
+    );
+  }
+});
+
 test("remote-scope: quotePosixArg and buildRemoteSpawnSpec produce pure argv arrays", () => {
   assert.equal(quotePosixArg("plain"), "'plain'");
   assert.equal(quotePosixArg("o'brien's repo"), "'o'\\''brien'\\''s repo'");
@@ -736,7 +762,8 @@ test(
       await assert.rejects(() => svc.fsList({ path: "../outside" }), (e) => e.code === "PATH_OUTSIDE_WORKSPACE");
       await assert.rejects(() => svc.gitDiff({ path: "../outside/secret.txt" }), (e) => e.code === "PATH_OUTSIDE_WORKSPACE");
       await assert.rejects(() => svc.fsRead({ path: "escape-link.txt" }), (e) => e.code === "PATH_OUTSIDE_WORKSPACE");
-      await assert.rejects(() => svc.call("terminal/create"), (e) => e.code === "NOT_SUPPORTED");
+      await assert.rejects(() => svc.call(PLATFORM_METHODS.WORKSPACE_PICK), (e) => e.code === "NOT_SUPPORTED");
+      await assert.rejects(() => svc.call(PLATFORM_METHODS.TERMINAL_DATA), (e) => e.code === "NOT_IMPLEMENTED");
     }
 
     // Also verify non-git remote directory degrades gracefully
@@ -864,3 +891,266 @@ test("createRemotePlatformService: supports injectable execFileImpl (promise and
   assert.equal(calls[1].opts.shell, false);
 });
 
+// ---------------------------------------------------------------------------
+// 5. Remote fs/list -print0 extreme filenames (newlines, quotes, spaces, Unicode)
+// ---------------------------------------------------------------------------
+
+test(
+  "createRemotePlatformService: fs/list uses -print0 and preserves newline/quote/space/unicode filenames without boundary corruption",
+  { skip: process.platform === "win32" ? "Mock ssh/wsl/docker scripts require POSIX /bin/sh" : false },
+  async () => {
+    const root = makeTempDir();
+    try {
+      const ws = path.join(root, "ws-print0");
+      const wsTrailingNl = `${ws}\n`;
+      fs.mkdirSync(ws, { recursive: true });
+      fs.mkdirSync(wsTrailingNl, { recursive: true });
+
+      const nlFile = "line1\nline2.txt";
+      const trailFile = "trailing\n";
+      const specialFile = "weird 'quote' \"dbl\" 日本語.txt";
+      const nlDir = "dir\nwith\nnl";
+      const nestedFile = "nested\nfile.txt";
+
+      fs.writeFileSync(path.join(ws, nlFile), "abc", "utf8");
+      fs.writeFileSync(path.join(ws, trailFile), "de", "utf8");
+      fs.writeFileSync(path.join(ws, specialFile), "fghij", "utf8");
+      fs.mkdirSync(path.join(ws, nlDir), { recursive: true });
+      fs.writeFileSync(path.join(ws, nlDir, nestedFile), "klmn", "utf8");
+      fs.writeFileSync(path.join(wsTrailingNl, "secret.txt"), "OUTSIDE", "utf8");
+      fs.symlinkSync(path.join(wsTrailingNl, "secret.txt"), path.join(ws, "nl-escape.txt"));
+
+      const logFile = path.join(root, "print0-transport.log");
+      const mockSsh = writeMockSshBin(root, logFile);
+      const mockWsl = writeMockWslBin(root, logFile);
+      const mockDocker = writeMockDockerBin(root, logFile);
+
+      const services = [
+        createRemotePlatformService({ scope: `ssh://alice@dev${ws}`, sshBin: mockSsh }),
+        createRemotePlatformService({ scope: `wsl://Ubuntu-22.04${ws}`, wslBin: mockWsl }),
+        createRemotePlatformService({ scope: `docker://ctr-1${ws}`, dockerBin: mockDocker }),
+      ];
+
+      for (const svc of services) {
+        const listed = await svc.fsList({ depth: 3 });
+        assert.equal(listed.truncated, false);
+
+        const byPath = new Map(listed.entries.map((e) => [e.path, e]));
+        assert.deepEqual(byPath.get(nlFile), { name: nlFile, path: nlFile, type: "file", size: 3 });
+        assert.deepEqual(byPath.get(trailFile), { name: trailFile, path: trailFile, type: "file", size: 2 });
+        assert.deepEqual(byPath.get(specialFile), {
+          name: specialFile,
+          path: specialFile,
+          type: "file",
+          size: 5,
+        });
+        assert.deepEqual(byPath.get(nlDir), { name: nlDir, path: nlDir, type: "dir", size: 0 });
+        assert.deepEqual(byPath.get(`${nlDir}/${nestedFile}`), {
+          name: nestedFile,
+          path: `${nlDir}/${nestedFile}`,
+          type: "file",
+          size: 4,
+        });
+        assert.equal(byPath.has("nl-escape.txt"), false, "Trailing-newline sibling symlink must be blocked");
+        assert.equal(listed.entries.length, 5);
+
+        const trunc = await svc.fsList({ depth: 3, maxEntries: 2 });
+        assert.equal(trunc.entries.length, 2);
+        assert.equal(trunc.truncated, true);
+      }
+
+      const logs = readLogLines(logFile);
+      assert.ok(
+        logs.every((l) => l.args.some((a) => String(a).includes("-print0"))),
+        "Remote fs/list command must invoke find with -print0"
+      );
+    } finally {
+      cleanupDir(root);
+    }
+  }
+);
+
+// ---------------------------------------------------------------------------
+// 6. RemoteTerminalManager & createRemotePlatformService terminal/* support
+// ---------------------------------------------------------------------------
+
+function isPidAlive(pid) {
+  if (typeof pid !== "number" || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code !== "ESRCH");
+  }
+}
+
+test("RemoteTerminalManager: rejects local scope", () => {
+  assert.throws(() => new RemoteTerminalManager({ scope: "/tmp/local-ws" }), TypeError);
+  assert.throws(() => new RemoteTerminalManager({ scope: { kind: "local", workspacePath: "/tmp/local-ws" } }), TypeError);
+});
+
+test(
+  "createRemotePlatformService: terminal create/write/data/list/resize/kill/exit, cwd guards & dispose via mock ssh/wsl/docker",
+  { skip: process.platform === "win32" ? "Mock ssh/wsl/docker scripts require POSIX /bin/sh" : false },
+  async () => {
+    const root = makeTempDir();
+    try {
+      const ws = path.join(root, "term 'ws'");
+      const subDir = path.join(ws, "sub");
+      const outside = path.join(root, "outside");
+      fs.mkdirSync(subDir, { recursive: true });
+      fs.mkdirSync(outside, { recursive: true });
+      fs.symlinkSync(outside, path.join(ws, "escape-dir"));
+
+      const logFile = path.join(root, "term-transport.log");
+      const mockSsh = writeMockSshBin(root, logFile);
+      const mockWsl = writeMockWslBin(root, logFile);
+      const mockDocker = writeMockDockerBin(root, logFile);
+
+      const cases = [
+        { name: "ssh", scope: `ssh://alice@dev-box:2222${ws}`, opts: { sshBin: mockSsh } },
+        { name: "wsl", scope: `wsl://Ubuntu-22.04${ws}`, opts: { wslBin: mockWsl } },
+        { name: "docker", scope: `docker://ctr-1${ws}`, opts: { dockerBin: mockDocker } },
+      ];
+
+      for (const c of cases) {
+        const svc = createRemotePlatformService({
+          scope: c.scope,
+          ...c.opts,
+          killGraceMs: 200,
+        });
+        const dataChunks = [];
+        const exits = [];
+        svc.onTerminalData((ev) => dataChunks.push(ev));
+        svc.onTerminalExit((ev) => exits.push(ev));
+
+        try {
+          // Local cwd validation guards
+          await assert.rejects(
+            () => svc.call(PLATFORM_METHODS.TERMINAL_CREATE, { cwd: "../outside" }),
+            (e) => e.code === "PATH_OUTSIDE_WORKSPACE"
+          );
+          await assert.rejects(
+            () => svc.call(PLATFORM_METHODS.TERMINAL_CREATE, { cwd: outside }),
+            (e) => e.code === "PATH_OUTSIDE_WORKSPACE"
+          );
+          await assert.rejects(
+            () => svc.call(PLATFORM_METHODS.TERMINAL_CREATE, { cwd: "sub/../../outside" }),
+            (e) => e.code === "PATH_OUTSIDE_WORKSPACE"
+          );
+          await assert.rejects(
+            () => svc.call(PLATFORM_METHODS.TERMINAL_CREATE, { cwd: "sub\\..\\outside" }),
+            (e) => e.code === "INVALID_PATH"
+          );
+          await assert.rejects(
+            () => svc.call(PLATFORM_METHODS.TERMINAL_CREATE, { cwd: "sub\nnext" }),
+            (e) => e.code === "INVALID_PATH"
+          );
+          await assert.rejects(
+            () => svc.call(PLATFORM_METHODS.TERMINAL_CREATE, { shell: "/bin/sh; id" }),
+            (e) => e.code === "INVALID_REMOTE_ARG"
+          );
+          await assert.rejects(
+            () => svc.call(PLATFORM_METHODS.TERMINAL_CREATE, { shell: "-c" }),
+            (e) => e.code === "INVALID_REMOTE_ARG"
+          );
+
+          // Remote symlink escape guard
+          const escaped = await svc.call(PLATFORM_METHODS.TERMINAL_CREATE, { cwd: "escape-dir" });
+          await waitFor(
+            () => exits.some((e) => e.terminalId === escaped.terminalId),
+            { timeoutMs: 4000, message: `Expected symlink-escaped cwd to exit (${c.name})` }
+          );
+          const escapeOutput = dataChunks
+            .filter((d) => d.terminalId === escaped.terminalId)
+            .map((d) => d.data)
+            .join("");
+          assert.ok(
+            escapeOutput.includes("OPENZCODE_ERR:PATH_OUTSIDE_WORKSPACE"),
+            `Expected PATH_OUTSIDE_WORKSPACE from remote symlink check (${c.name}), got: ${escapeOutput}`
+          );
+
+          // Normal interactive lifecycle
+          const created = await svc.call(PLATFORM_METHODS.TERMINAL_CREATE, {
+            cwd: "sub",
+            cols: 100,
+            rows: 30,
+          });
+          assert.ok(created.terminalId.startsWith("term_"));
+          assert.equal(created.mode, "remote-pipe");
+          assert.equal(created.cwd, subDir);
+          assert.equal(created.cols, 100);
+          assert.equal(created.rows, 30);
+          assert.ok(typeof created.pid === "number" && created.pid > 0);
+
+          const listedBefore = await svc.call("terminal/list");
+          assert.equal(listedBefore.terminals.length, 1);
+          assert.equal(listedBefore.terminals[0].terminalId, created.terminalId);
+          assert.equal(listedBefore.terminals[0].mode, "remote-pipe");
+
+          const marker = `REM_TERM_${c.name}_OK`;
+          await svc.call(PLATFORM_METHODS.TERMINAL_WRITE, {
+            terminalId: created.terminalId,
+            data: `echo "${marker}:$PWD:$TERM"\n`,
+          });
+
+          await waitFor(
+            () =>
+              dataChunks
+                .filter((d) => d.terminalId === created.terminalId)
+                .map((d) => d.data)
+                .join("")
+                .includes(`${marker}:${subDir}:xterm-256color`),
+            { timeoutMs: 4000, message: `Expected marker output with cwd and TERM (${c.name})` }
+          );
+
+          const resized = await svc.call(PLATFORM_METHODS.TERMINAL_RESIZE, {
+            terminalId: created.terminalId,
+            cols: 140,
+            rows: 45,
+          });
+          assert.deepEqual(resized, {
+            ok: true,
+            terminalId: created.terminalId,
+            cols: 140,
+            rows: 45,
+            mode: "remote-pipe",
+            resized: false,
+          });
+          const listedAfterResize = await svc.call("terminal/list");
+          assert.equal(listedAfterResize.terminals[0].cols, 140);
+          assert.equal(listedAfterResize.terminals[0].rows, 45);
+
+          const killed = await svc.call(PLATFORM_METHODS.TERMINAL_KILL, { terminalId: created.terminalId });
+          assert.deepEqual(killed, { ok: true, terminalId: created.terminalId });
+
+          await waitFor(
+            () => exits.some((e) => e.terminalId === created.terminalId),
+            { timeoutMs: 4000, message: `Expected exit event after kill (${c.name})` }
+          );
+          await waitFor(() => !isPidAlive(created.pid), {
+            timeoutMs: 3000,
+            message: `Expected process ${created.pid} to exit after kill (${c.name})`,
+          });
+          assert.equal((await svc.call("terminal/list")).terminals.length, 0);
+
+          // Spawn two terminals and verify dispose() cleans up all child processes
+          const t1 = await svc.call(PLATFORM_METHODS.TERMINAL_CREATE, { cwd: "." });
+          const t2 = await svc.call(PLATFORM_METHODS.TERMINAL_CREATE, { cwd: "sub" });
+          assert.equal((await svc.call("terminal/list")).terminals.length, 2);
+
+          await svc.dispose();
+          assert.equal((await svc.call("terminal/list")).terminals.length, 0);
+          await waitFor(() => !isPidAlive(t1.pid) && !isPidAlive(t2.pid), {
+            timeoutMs: 3000,
+            message: `Expected dispose() to terminate all remote terminals (${c.name})`,
+          });
+        } finally {
+          await svc.dispose();
+        }
+      }
+    } finally {
+      cleanupDir(root);
+    }
+  }
+);
