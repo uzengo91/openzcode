@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import {
+  COMMAND_TYPES,
   TOPICS,
+  UNIFIED_PROTOCOL_VERSION,
   createEmptySnapshot,
   workspaceKey,
   type Effort,
@@ -8,6 +10,7 @@ import {
   type ProjectionSnapshot,
 } from "../lib/shared";
 import {
+  DEFAULT_CLIENT_ID,
   buildQueueCommand,
   buildResolveInteractionCommand,
   buildRewindCommand,
@@ -18,6 +21,7 @@ import {
   normalizeClientEffort,
   normalizeClientMode,
 } from "../lib/commands";
+import { parseProjectionTopic } from "../lib/controls";
 import type { OpenZCodeClient } from "../transport/client";
 import type {
   AppConfig,
@@ -35,6 +39,8 @@ export interface SessionState {
   sessions: SessionSummary[];
   currentSessionId: string | null;
   subscribedTopic: string | null;
+  subscribedSessionsIndexTopic: string | null;
+  subscribedWorkspaceConfigTopic: string | null;
   /** Authoritative ConversationSnapshot map keyed by sessionId (single source of truth). */
   snapshots: Record<string, ProjectionSnapshot>;
   /** Transient interaction status overlays only for legacy fallback events. */
@@ -43,13 +49,16 @@ export interface SessionState {
   slashCommands: SlashCommandEntry[];
   runningSessionIds: Record<string, boolean>;
 
-  setWorkspace: (workspace: string) => void;
+  setWorkspace: (workspace: string, explicitWsKey?: string) => void;
   setEngineStatus: (status: EngineStatus) => void;
   setConfig: (config: AppConfig | null) => void;
   setSessions: (sessions: SessionSummary[]) => void;
   setCurrentSessionId: (sessionId: string | null) => void;
   setSubscribedTopic: (topic: string | null) => void;
   upsertSnapshot: (sessionId: string, snapshot: ProjectionSnapshot) => void;
+  applySessionsIndexSnapshot: (snapshot: unknown) => void;
+  applyWorkspaceConfigSnapshot: (snapshot: unknown) => void;
+  handleProjectionTopicUpdate: (topic: string, snapshot: ProjectionSnapshot) => void;
   clearSnapshots: () => void;
   setDraft: (draft: string) => void;
   setSearchQuery: (q: string) => void;
@@ -62,6 +71,8 @@ export interface SessionState {
   getEffectiveEffort: () => Effort;
 
   // Client-backed actions
+  syncWorkspaceTopics: (client: OpenZCodeClient, targetWsKey?: string) => Promise<void>;
+  unsubscribeWorkspaceTopics: (client: OpenZCodeClient) => Promise<void>;
   refreshConfig: (client: OpenZCodeClient) => Promise<void>;
   refreshSessions: (client: OpenZCodeClient) => Promise<void>;
   refreshSlashCommands: (client: OpenZCodeClient) => Promise<void>;
@@ -123,13 +134,22 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   sessions: [],
   currentSessionId: null,
   subscribedTopic: null,
+  subscribedSessionsIndexTopic: null,
+  subscribedWorkspaceConfigTopic: null,
   snapshots: {},
   draft: "",
   searchQuery: "",
   slashCommands: [],
   runningSessionIds: {},
 
-  setWorkspace: (workspace) => set({ workspace, wsKey: workspaceKey(workspace) }),
+  setWorkspace: (workspace, explicitWsKey) =>
+    set({
+      workspace,
+      wsKey:
+        typeof explicitWsKey === "string" && explicitWsKey.trim()
+          ? explicitWsKey.trim()
+          : workspaceKey(workspace),
+    }),
   setEngineStatus: (engineStatus) => set({ engineStatus }),
   setConfig: (config) => set({ config }),
   setSessions: (sessions) => set({ sessions }),
@@ -147,6 +167,82 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         runningSessionIds: { ...s.runningSessionIds, [sessionId]: isRunning },
       };
     }),
+
+  applySessionsIndexSnapshot: (snapshot) => {
+    if (!snapshot || typeof snapshot !== "object") return;
+    const rec = snapshot as Record<string, unknown>;
+    if (!Array.isArray(rec.sessions)) return;
+    const list = rec.sessions as SessionSummary[];
+    set((s) => {
+      const nextRunning = { ...s.runningSessionIds };
+      for (const item of list) {
+        if (!item?.id || !item.phase) continue;
+        // Prefer authoritative conversation snapshot if already loaded.
+        if (s.snapshots[item.id]) continue;
+        nextRunning[item.id] =
+          item.phase === "running" ||
+          item.phase === "waiting_interaction" ||
+          item.phase === "compacting";
+      }
+      return { sessions: list, runningSessionIds: nextRunning };
+    });
+  },
+
+  applyWorkspaceConfigSnapshot: (snapshot) => {
+    if (!snapshot || typeof snapshot !== "object") return;
+    const rec = snapshot as Record<string, unknown>;
+    set((s) => {
+      let nextConfig = s.config;
+      if (rec.config && typeof rec.config === "object" && !Array.isArray(rec.config)) {
+        nextConfig = rec.config as AppConfig;
+      } else if (
+        Array.isArray(rec.providers) ||
+        "defaultProviderId" in rec ||
+        "permissionMode" in rec ||
+        "effort" in rec
+      ) {
+        nextConfig = {
+          ...(s.config || { providers: [] }),
+          ...(Array.isArray(rec.providers) ? { providers: rec.providers as AppConfig["providers"] } : {}),
+          ...("defaultProviderId" in rec
+            ? { defaultProviderId: rec.defaultProviderId as AppConfig["defaultProviderId"] }
+            : {}),
+          ...("permissionMode" in rec
+            ? { permissionMode: rec.permissionMode as AppConfig["permissionMode"] }
+            : {}),
+          ...("effort" in rec ? { effort: rec.effort as AppConfig["effort"] } : {}),
+        };
+      }
+      const nextCommands = Array.isArray(rec.commands)
+        ? (rec.commands as SlashCommandEntry[])
+        : s.slashCommands;
+      return {
+        config: nextConfig,
+        slashCommands: nextCommands,
+      };
+    });
+  },
+
+  handleProjectionTopicUpdate: (topic, snapshot) => {
+    const parsed = parseProjectionTopic(topic);
+    if (parsed.kind === "conversation") {
+      get().upsertSnapshot(parsed.sessionId, snapshot);
+      return;
+    }
+    const activeKey = get().wsKey;
+    if (!activeKey) return;
+    if (parsed.kind === "sessions-index") {
+      if (workspaceKey(parsed.wsKey) === workspaceKey(activeKey)) {
+        get().applySessionsIndexSnapshot(snapshot);
+      }
+      return;
+    }
+    if (parsed.kind === "workspace-config") {
+      if (workspaceKey(parsed.wsKey) === workspaceKey(activeKey)) {
+        get().applyWorkspaceConfigSnapshot(snapshot);
+      }
+    }
+  },
 
   clearSnapshots: () => set({ snapshots: {}, runningSessionIds: {} }),
   setDraft: (draft) => set({ draft }),
@@ -172,6 +268,75 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const snap = get().getCurrentSnapshot();
     if (snap?.effort) return normalizeClientEffort(snap.effort);
     return normalizeClientEffort(get().config?.effort ?? "high");
+  },
+
+  syncWorkspaceTopics: async (client, targetWsKey) => {
+    const resolvedKey =
+      typeof targetWsKey === "string" && targetWsKey.trim()
+        ? targetWsKey.trim()
+        : get().wsKey;
+    const prevIdxTopic = get().subscribedSessionsIndexTopic;
+    const prevCfgTopic = get().subscribedWorkspaceConfigTopic;
+    const nextIdxTopic = resolvedKey ? TOPICS.sessionsIndexTopic(resolvedKey) : null;
+    const nextCfgTopic = resolvedKey ? TOPICS.workspaceConfigTopic(resolvedKey) : null;
+
+    const unsubs: Array<Promise<void>> = [];
+    if (prevIdxTopic && prevIdxTopic !== nextIdxTopic) {
+      unsubs.push(client.unsubscribeTopic(prevIdxTopic));
+      client.clearSnapshot(prevIdxTopic);
+    }
+    if (prevCfgTopic && prevCfgTopic !== nextCfgTopic) {
+      unsubs.push(client.unsubscribeTopic(prevCfgTopic));
+      client.clearSnapshot(prevCfgTopic);
+    }
+    if (unsubs.length > 0) {
+      await Promise.all(unsubs);
+    }
+
+    set({
+      subscribedSessionsIndexTopic: nextIdxTopic,
+      subscribedWorkspaceConfigTopic: nextCfgTopic,
+    });
+
+    if (!nextIdxTopic || !nextCfgTopic) return;
+
+    const [idxSnap, cfgSnap] = await Promise.all([
+      nextIdxTopic !== prevIdxTopic
+        ? client.subscribeTopic(nextIdxTopic, { optional: true }).catch(() => null)
+        : Promise.resolve(null),
+      nextCfgTopic !== prevCfgTopic
+        ? client.subscribeTopic(nextCfgTopic, { optional: true }).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    // Guard against workspace switching while subscribe RPCs were in flight.
+    if (get().subscribedSessionsIndexTopic === nextIdxTopic && idxSnap) {
+      get().applySessionsIndexSnapshot(idxSnap);
+    }
+    if (get().subscribedWorkspaceConfigTopic === nextCfgTopic && cfgSnap) {
+      get().applyWorkspaceConfigSnapshot(cfgSnap);
+    }
+  },
+
+  unsubscribeWorkspaceTopics: async (client) => {
+    const prevIdxTopic = get().subscribedSessionsIndexTopic;
+    const prevCfgTopic = get().subscribedWorkspaceConfigTopic;
+    set({
+      subscribedSessionsIndexTopic: null,
+      subscribedWorkspaceConfigTopic: null,
+    });
+    const unsubs: Array<Promise<void>> = [];
+    if (prevIdxTopic) {
+      unsubs.push(client.unsubscribeTopic(prevIdxTopic));
+      client.clearSnapshot(prevIdxTopic);
+    }
+    if (prevCfgTopic) {
+      unsubs.push(client.unsubscribeTopic(prevCfgTopic));
+      client.clearSnapshot(prevCfgTopic);
+    }
+    if (unsubs.length > 0) {
+      await Promise.all(unsubs);
+    }
   },
 
   refreshConfig: async (client) => {
@@ -322,11 +487,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const sessionId = get().currentSessionId;
     if (!sessionId) return;
     await client.invoke("v2/command", {
-      protocolVersion: "2.0",
+      protocolVersion: UNIFIED_PROTOCOL_VERSION,
       commandId: `cmd_stop_${Date.now()}`,
-      clientId: "openzcode-ade-ui",
+      clientId: DEFAULT_CLIENT_ID,
       sessionId,
-      type: "stop",
+      type: COMMAND_TYPES.STOP,
       payload: {},
     });
   },
@@ -370,11 +535,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     if (sessionId) {
       await client
         .invoke("v2/command", {
-          protocolVersion: "2.0",
+          protocolVersion: UNIFIED_PROTOCOL_VERSION,
           commandId: `cmd_model_${Date.now()}`,
-          clientId: "openzcode-ade-ui",
+          clientId: DEFAULT_CLIENT_ID,
           sessionId,
-          type: "switchModelConfig",
+          type: COMMAND_TYPES.SWITCH_MODEL_CONFIG,
           payload: { providerId },
         })
         .catch(() => {});

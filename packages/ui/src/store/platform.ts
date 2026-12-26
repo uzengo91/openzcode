@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { PLATFORM_METHODS } from "../lib/shared";
+import { ENGINE_EXTENSION_METHODS, LOCAL_PLATFORM_METHODS } from "../lib/shared";
 import type { OpenZCodeClient } from "../transport/client";
 import type {
   CheckpointEntry,
@@ -122,7 +122,7 @@ export const usePlatformStore = create<PlatformState>((set, get) => ({
     const key = dirPath || ".";
     set((s) => ({ loadingDirs: { ...s.loadingDirs, [key]: true } }));
     try {
-      const res = await client.invoke<FsListResult>(PLATFORM_METHODS.FS_LIST, {
+      const res = await client.invoke<FsListResult>(LOCAL_PLATFORM_METHODS.FS_LIST, {
         path: key,
         depth: key === "." ? 2 : 1,
         maxEntries: 500,
@@ -179,7 +179,7 @@ export const usePlatformStore = create<PlatformState>((set, get) => ({
       },
     }));
     try {
-      const res = await client.invoke<FsReadResult>(PLATFORM_METHODS.FS_READ, {
+      const res = await client.invoke<FsReadResult>(LOCAL_PLATFORM_METHODS.FS_READ, {
         path: filePath,
       });
       const entry: FsReadResult = { ...res, loading: false };
@@ -206,8 +206,8 @@ export const usePlatformStore = create<PlatformState>((set, get) => ({
     set({ gitLoading: true, diffStaged: staged, diffPath: targetPath });
     try {
       const [status, diff] = await Promise.all([
-        client.invoke<GitStatusResult>(PLATFORM_METHODS.GIT_STATUS, {}),
-        client.invoke<GitDiffResult>(PLATFORM_METHODS.GIT_DIFF, {
+        client.invoke<GitStatusResult>(LOCAL_PLATFORM_METHODS.GIT_STATUS, {}),
+        client.invoke<GitDiffResult>(LOCAL_PLATFORM_METHODS.GIT_DIFF, {
           staged,
           ...(targetPath ? { path: targetPath } : {}),
         }),
@@ -228,9 +228,10 @@ export const usePlatformStore = create<PlatformState>((set, get) => ({
       return;
     }
     try {
-      const res = await client.invoke<{ checkpoints?: CheckpointEntry[] }>("checkpoint/list", {
-        sessionId,
-      });
+      const res = await client.invoke<{ checkpoints?: CheckpointEntry[] }>(
+        ENGINE_EXTENSION_METHODS.CHECKPOINT_LIST,
+        { sessionId }
+      );
       set({ checkpoints: Array.isArray(res?.checkpoints) ? res.checkpoints : [] });
     } catch {
       set({ checkpoints: [] });
@@ -241,7 +242,10 @@ export const usePlatformStore = create<PlatformState>((set, get) => ({
 
   refreshSandboxStatus: async (client) => {
     try {
-      const status = await client.invoke<SandboxStatus>("sandbox/status", {});
+      const status = await client.invoke<SandboxStatus>(
+        ENGINE_EXTENSION_METHODS.SANDBOX_STATUS,
+        {}
+      );
       if (status && typeof status === "object" && status.backend) {
         set({ sandboxStatus: status });
       }
@@ -256,7 +260,7 @@ export const usePlatformStore = create<PlatformState>((set, get) => ({
       pid?: number | null;
       cwd: string;
       mode: string;
-    }>(PLATFORM_METHODS.TERMINAL_CREATE, {
+    }>(LOCAL_PLATFORM_METHODS.TERMINAL_CREATE, {
       ...(cwd ? { cwd } : {}),
       cols: 100,
       rows: 28,
@@ -282,7 +286,7 @@ export const usePlatformStore = create<PlatformState>((set, get) => ({
   refreshTerminals: async (client) => {
     try {
       const res = await client.invoke<{ terminals?: Array<Partial<TerminalInstance>> } | Array<Partial<TerminalInstance>>>(
-        "terminal/list",
+        LOCAL_PLATFORM_METHODS.TERMINAL_LIST,
         {}
       );
       const rawList = Array.isArray(res) ? res : Array.isArray(res?.terminals) ? res.terminals : [];
@@ -317,15 +321,15 @@ export const usePlatformStore = create<PlatformState>((set, get) => ({
   },
 
   writeTerminal: async (client, terminalId, data) => {
-    await client.invoke(PLATFORM_METHODS.TERMINAL_WRITE, { terminalId, data });
+    await client.invoke(LOCAL_PLATFORM_METHODS.TERMINAL_WRITE, { terminalId, data });
   },
 
   resizeTerminal: async (client, terminalId, cols, rows) => {
-    await client.invoke(PLATFORM_METHODS.TERMINAL_RESIZE, { terminalId, cols, rows });
+    await client.invoke(LOCAL_PLATFORM_METHODS.TERMINAL_RESIZE, { terminalId, cols, rows });
   },
 
   killTerminal: async (client, terminalId) => {
-    await client.invoke(PLATFORM_METHODS.TERMINAL_KILL, { terminalId }).catch(() => {});
+    await client.invoke(LOCAL_PLATFORM_METHODS.TERMINAL_KILL, { terminalId }).catch(() => {});
     set((s) => {
       const next = s.terminals.filter((t) => t.terminalId !== terminalId);
       const active =

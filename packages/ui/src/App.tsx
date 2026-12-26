@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createOpenZCodeClient, type OpenZCodeClient } from "./transport/client";
 import { resolveWorkspaceSwitch } from "./lib/commands";
-import { TOPICS } from "./lib/shared";
+import { LOCAL_PLATFORM_METHODS, TOPICS } from "./lib/shared";
 import { usePlatformStore } from "./store/platform";
 import { useSessionStore } from "./store/session";
 import { useWorkbenchStore } from "./store/workbench";
@@ -39,14 +39,12 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
   }, [theme]);
 
   useEffect(() => {
+    let cancelled = false;
     const cleanups: Array<() => void> = [];
 
     cleanups.push(
       client.on("projection", ({ topic, snapshot }) => {
-        if (topic.startsWith("conversation:")) {
-          const sessionId = topic.slice("conversation:".length);
-          useSessionStore.getState().upsertSnapshot(sessionId, snapshot);
-        }
+        useSessionStore.getState().handleProjectionTopicUpdate(topic, snapshot);
       })
     );
 
@@ -58,6 +56,10 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
           void useSessionStore.getState().refreshSessions(client).catch(() => {});
           void useSessionStore.getState().refreshSlashCommands(client);
           void usePlatformStore.getState().refreshSandboxStatus(client);
+          const wsKey = useSessionStore.getState().wsKey;
+          if (wsKey) {
+            void useSessionStore.getState().syncWorkspaceTopics(client, wsKey).catch(() => {});
+          }
         }
       })
     );
@@ -88,7 +90,7 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
     );
 
     cleanups.push(
-      client.on("terminal/data", ({ terminalId, data }) => {
+      client.on(LOCAL_PLATFORM_METHODS.TERMINAL_DATA, ({ terminalId, data }) => {
         if (terminalId && typeof data === "string") {
           usePlatformStore.getState().appendTerminalData(terminalId, data);
         }
@@ -96,7 +98,7 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
     );
 
     cleanups.push(
-      client.on("terminal/exit", ({ terminalId, code, signal }) => {
+      client.on(LOCAL_PLATFORM_METHODS.TERMINAL_EXIT, ({ terminalId, code, signal }) => {
         if (terminalId) {
           usePlatformStore.getState().markTerminalExited(terminalId, code ?? null, signal ?? null);
         }
@@ -116,12 +118,19 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
 
     client.connect();
 
-    // Bootstrap workspace, config, sandbox status, sessions, and resume latest conversation.
+    // Bootstrap workspace, config, sandbox status, sessions, conflated topics, and resume latest conversation.
     const bootstrap = async () => {
       try {
         const info = await client.getInfo();
+        if (cancelled) return;
         const ws = typeof info.workspace === "string" ? info.workspace : "";
-        if (ws) useSessionStore.getState().setWorkspace(ws);
+        const infoWsKey =
+          typeof info.workspaceKey === "string" && info.workspaceKey.trim()
+            ? info.workspaceKey.trim()
+            : typeof info.workspaceIdentity === "string" && info.workspaceIdentity.trim()
+              ? info.workspaceIdentity.trim()
+              : undefined;
+        if (ws) useSessionStore.getState().setWorkspace(ws, infoWsKey);
         if (client.mode === "electron") {
           useSessionStore.getState().setEngineStatus({
             state: info.engineReady ? "ready" : "starting",
@@ -130,13 +139,20 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
           useSessionStore.getState().setEngineStatus({ state: "ready" });
         }
       } catch (err) {
+        if (cancelled) return;
         useSessionStore.getState().setEngineStatus({
           state: "error",
           message: err instanceof Error ? err.message : String(err),
         });
       }
 
+      if (cancelled) return;
+      const activeWsKey = useSessionStore.getState().wsKey;
+
       await Promise.all([
+        activeWsKey
+          ? useSessionStore.getState().syncWorkspaceTopics(client, activeWsKey).catch(() => {})
+          : Promise.resolve(),
         useSessionStore.getState().refreshConfig(client).catch(() => {}),
         useSessionStore.getState().refreshSessions(client).catch(() => {}),
         useSessionStore.getState().refreshSlashCommands(client),
@@ -144,6 +160,7 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
         usePlatformStore.getState().loadDir(client, "."),
       ]);
 
+      if (cancelled) return;
       const sessions = useSessionStore.getState().sessions;
       if (sessions.length > 0 && !useSessionStore.getState().currentSessionId) {
         await useSessionStore.getState().openSession(client, sessions[0].id).catch(() => {});
@@ -153,7 +170,9 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
     void bootstrap();
 
     return () => {
+      cancelled = true;
       for (const fn of cleanups) fn();
+      void useSessionStore.getState().unsubscribeWorkspaceTopics(client).catch(() => {});
       if (!injectedClient) client.disconnect();
     };
   }, [client, injectedClient, pushToast]);
@@ -184,16 +203,26 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
 
   const handlePickWorkspace = useCallback(async () => {
     try {
-      const res = await client.invoke<{ picked?: string }>("workspace/pick", {});
+      const res = await client.invoke<{ picked?: string; workspaceKey?: string }>(
+        LOCAL_PLATFORM_METHODS.WORKSPACE_PICK,
+        {}
+      );
       if (!res?.picked) return;
       const currentWs = useSessionStore.getState().workspace;
       const next = resolveWorkspaceSwitch(currentWs, res.picked);
       if (!next.changed) return;
 
+      const nextWsKey =
+        typeof res.workspaceKey === "string" && res.workspaceKey.trim()
+          ? res.workspaceKey.trim()
+          : next.key;
+
       const prevTopic = useSessionStore.getState().subscribedTopic;
       if (prevTopic) await client.unsubscribeTopic(prevTopic);
+      await useSessionStore.getState().unsubscribeWorkspaceTopics(client);
 
-      useSessionStore.getState().setWorkspace(next.workspace);
+      client.setActiveWorkspaceKey?.(null);
+      useSessionStore.getState().setWorkspace(next.workspace, nextWsKey);
       useSessionStore.getState().setCurrentSessionId(null);
       useSessionStore.getState().setSubscribedTopic(null);
       useSessionStore.getState().clearSnapshots();
@@ -201,6 +230,7 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
       useWorkbenchStore.getState().setActiveFilePath(null);
 
       await Promise.all([
+        useSessionStore.getState().syncWorkspaceTopics(client, nextWsKey).catch(() => {}),
         useSessionStore.getState().refreshSessions(client).catch(() => {}),
         useSessionStore.getState().refreshSlashCommands(client),
         usePlatformStore.getState().loadDir(client, "."),

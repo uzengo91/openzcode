@@ -25,12 +25,16 @@ before(async () => {
   fs.writeFileSync(
     entryPath,
     `
+    export * from ${JSON.stringify(path.join(pkgRoot, "src/lib/shared.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/transport/client.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/lib/markdown.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/lib/ansi.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/lib/diff.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/lib/commands.ts"))};
+    export * from ${JSON.stringify(path.join(pkgRoot, "src/lib/controls.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/store/platform.ts"))};
+    export * from ${JSON.stringify(path.join(pkgRoot, "src/store/session.ts"))};
+    export * from ${JSON.stringify(path.join(pkgRoot, "src/store/remote.ts"))};
     `,
     "utf8"
   );
@@ -548,3 +552,510 @@ describe("store/platform.ts", () => {
     assert.equal(store.getState().activeTerminalId, "t3");
   });
 });
+
+describe("shared constants alignment & source guardrails", () => {
+  it("re-exports grouped @openzcode/shared method constants with disjoint local routing", () => {
+    assert.deepEqual(uiMod.LOCAL_PLATFORM_METHODS, shared.LOCAL_PLATFORM_METHODS);
+    assert.deepEqual(uiMod.ENGINE_EXTENSION_METHODS, shared.ENGINE_EXTENSION_METHODS);
+    assert.deepEqual(uiMod.REMOTE_CONTROL_METHODS, shared.REMOTE_CONTROL_METHODS);
+    assert.deepEqual(uiMod.CHANNELS_CONTROL_METHODS, shared.CHANNELS_CONTROL_METHODS);
+    assert.deepEqual(uiMod.APP_CONTROL_METHODS, shared.APP_CONTROL_METHODS);
+    assert.equal(uiMod.isLocalPlatformMethod(uiMod.LOCAL_PLATFORM_METHODS.TERMINAL_LIST), true);
+    assert.equal(uiMod.isLocalPlatformMethod(uiMod.ENGINE_EXTENSION_METHODS.CHECKPOINT_LIST), false);
+    assert.equal(uiMod.isLocalPlatformMethod(uiMod.ENGINE_EXTENSION_METHODS.SANDBOX_STATUS), false);
+    assert.equal(uiMod.isLocalPlatformMethod(uiMod.REMOTE_CONTROL_METHODS.REMOTE_CONNECT), false);
+    assert.equal(uiMod.isLocalPlatformMethod(uiMod.CHANNELS_CONTROL_METHODS.CHANNELS_PAIR), false);
+    assert.equal(uiMod.isLocalPlatformMethod(uiMod.APP_CONTROL_METHODS.APP_CHECK_UPDATE), false);
+    assert.equal(uiMod.isRemoteControlMethod(uiMod.REMOTE_CONTROL_METHODS.REMOTE_LIST), true);
+    assert.equal(uiMod.isChannelsControlMethod(uiMod.CHANNELS_CONTROL_METHODS.CHANNELS_STATUS), true);
+  });
+
+  it("keeps packages/ui/src free of hardcoded RPC literals and dangerouslySetInnerHTML", () => {
+    const srcDir = path.join(pkgRoot, "src");
+    const files = [];
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (/\.(ts|tsx)$/.test(entry.name)) files.push(full);
+      }
+    };
+    walk(srcDir);
+
+    const forbidden = [
+      '"checkpoint/list"',
+      '"sandbox/status"',
+      '"remote/list"',
+      '"remote/connect"',
+      '"remote/disconnect"',
+      '"channels/status"',
+      '"channels/pair"',
+      '"app/checkUpdate"',
+      '"workspace/pick"',
+      '"terminal/list"',
+      '"app/state"',
+      '"conversation:"',
+      '"sessions-index:"',
+      '"workspace-config:"',
+      "dangerouslySetInnerHTML",
+    ];
+    for (const file of files) {
+      const content = fs.readFileSync(file, "utf8");
+      for (const needle of forbidden) {
+        assert.equal(
+          content.includes(needle),
+          false,
+          `Found forbidden literal ${needle} in ${path.relative(pkgRoot, file)}`
+        );
+      }
+    }
+  });
+
+  it("uses rel=noopener noreferrer on external update links", () => {
+    const modalsSrc = fs.readFileSync(path.join(pkgRoot, "src/components/Modals.tsx"), "utf8");
+    assert.ok(modalsSrc.includes('rel="noopener noreferrer"'));
+    assert.ok(modalsSrc.includes("APP_CONTROL_METHODS.APP_CHECK_UPDATE"));
+    assert.ok(modalsSrc.includes("CHANNELS_CONTROL_METHODS.CHANNELS_STATUS"));
+    assert.ok(modalsSrc.includes("CHANNELS_CONTROL_METHODS.CHANNELS_PAIR"));
+  });
+});
+
+describe("conflated workspace topics (sessions-index & workspace-config)", () => {
+  it("parses conversation, sessions-index, and workspace-config topics via shared builders", () => {
+    assert.deepEqual(uiMod.parseProjectionTopic(shared.TOPICS.conversationTopic("s-42")), {
+      kind: "conversation",
+      sessionId: "s-42",
+    });
+    assert.deepEqual(uiMod.parseProjectionTopic(shared.TOPICS.sessionsIndexTopic("/repo/a")), {
+      kind: "sessions-index",
+      wsKey: "/repo/a",
+    });
+    assert.deepEqual(uiMod.parseProjectionTopic(shared.TOPICS.workspaceConfigTopic("/repo/a/")), {
+      kind: "workspace-config",
+      wsKey: "/repo/a",
+    });
+    assert.equal(uiMod.parseProjectionTopic("other:xyz").kind, "unknown");
+  });
+
+  it("subscribes, updates live state with workspace isolation, switches cleanly, and unsubscribes", async () => {
+    const subscribed = [];
+    const unsubscribed = [];
+    const cleared = [];
+    const fakeClient = {
+      subscribeTopic: async (topic, opts) => {
+        subscribed.push({ topic, opts });
+        if (topic === shared.TOPICS.sessionsIndexTopic("/ws/a")) {
+          return { sessions: [{ id: "s1", title: "Alpha", phase: "running" }] };
+        }
+        if (topic === shared.TOPICS.workspaceConfigTopic("/ws/a")) {
+          return {
+            config: { providers: [{ id: "p1", name: "P1", model: "m1", baseUrl: "https://x", protocol: "openai" }], defaultProviderId: "p1" },
+            commands: [{ name: "/review", description: "Review diff" }],
+          };
+        }
+        return null;
+      },
+      unsubscribeTopic: async (topic) => {
+        unsubscribed.push(topic);
+      },
+      clearSnapshot: (topic) => {
+        cleared.push(topic);
+      },
+    };
+
+    const store = uiMod.useSessionStore;
+    store.setState({
+      workspace: "/ws/a",
+      wsKey: "/ws/a",
+      sessions: [],
+      config: null,
+      slashCommands: [],
+      snapshots: {},
+      runningSessionIds: {},
+      subscribedSessionsIndexTopic: null,
+      subscribedWorkspaceConfigTopic: null,
+    });
+
+    await store.getState().syncWorkspaceTopics(fakeClient, "/ws/a");
+    assert.deepEqual(
+      subscribed.map((s) => s.topic),
+      [shared.TOPICS.sessionsIndexTopic("/ws/a"), shared.TOPICS.workspaceConfigTopic("/ws/a")]
+    );
+    assert.ok(subscribed.every((s) => s.opts?.optional === true));
+    assert.equal(store.getState().sessions.length, 1);
+    assert.equal(store.getState().sessions[0].id, "s1");
+    assert.equal(store.getState().runningSessionIds.s1, true);
+    assert.equal(store.getState().config.defaultProviderId, "p1");
+    assert.equal(store.getState().slashCommands[0].name, "/review");
+
+    // Live cross-window update for active workspace applies cleanly.
+    store.getState().handleProjectionTopicUpdate(shared.TOPICS.sessionsIndexTopic("/ws/a"), {
+      sessions: [
+        { id: "s1", title: "Alpha", phase: "idle" },
+        { id: "s2", title: "Beta", phase: "running" },
+      ],
+    });
+    assert.equal(store.getState().sessions.length, 2);
+    assert.equal(store.getState().runningSessionIds.s2, true);
+
+    // Frame belonging to another workspace must be ignored.
+    store.getState().handleProjectionTopicUpdate(shared.TOPICS.sessionsIndexTopic("/ws/other"), {
+      sessions: [{ id: "leak", title: "Should Not Appear" }],
+    });
+    assert.equal(store.getState().sessions.length, 2);
+
+    // Switching workspace unsubscribes and clears old topics before subscribing new ones.
+    await store.getState().syncWorkspaceTopics(fakeClient, "/ws/b");
+    assert.deepEqual(unsubscribed, [
+      shared.TOPICS.sessionsIndexTopic("/ws/a"),
+      shared.TOPICS.workspaceConfigTopic("/ws/a"),
+    ]);
+    assert.deepEqual(cleared, [
+      shared.TOPICS.sessionsIndexTopic("/ws/a"),
+      shared.TOPICS.workspaceConfigTopic("/ws/a"),
+    ]);
+
+    // Unmount cleanup unsubscribes current workspace topics.
+    await store.getState().unsubscribeWorkspaceTopics(fakeClient);
+    assert.deepEqual(unsubscribed.slice(2), [
+      shared.TOPICS.sessionsIndexTopic("/ws/b"),
+      shared.TOPICS.workspaceConfigTopic("/ws/b"),
+    ]);
+  });
+
+  it("tolerates unsupported conflated topics without throwing or retrying on WS reconnect", async () => {
+    const sockets = [];
+    const sent = [];
+
+    class FakeWs {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 0;
+        this.onopen = null;
+        this.onmessage = null;
+        this.onerror = null;
+        this.onclose = null;
+        sockets.push(this);
+      }
+      send(raw) {
+        const msg = JSON.parse(raw);
+        sent.push(msg);
+        setTimeout(() => {
+          if (msg.method === "v2/subscribe" && msg.params.topic.startsWith("sessions-index:")) {
+            this.onmessage?.({
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: { code: -32602, message: "Unsupported topic" },
+              }),
+            });
+          } else {
+            this.onmessage?.({
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { subscriptionId: `sub_${msg.id}` },
+              }),
+            });
+          }
+        }, 0);
+      }
+      close() {
+        this.readyState = 3;
+        this.onclose?.({ code: 1000, reason: "close" });
+      }
+      openNow() {
+        this.readyState = 1;
+        this.onopen?.({});
+      }
+    }
+
+    const client = uiMod.createOpenZCodeClient({
+      mode: "web",
+      bridge: null,
+      location: { protocol: "http:", host: "127.0.0.1:4310", origin: "http://127.0.0.1:4310", search: "" },
+      WebSocketImpl: FakeWs,
+      baseReconnectDelayMs: 10,
+      maxReconnectDelayMs: 30,
+    });
+
+    client.connect();
+    sockets[0].openNow();
+
+    const convTopic = shared.TOPICS.conversationTopic("s1");
+    await client.subscribeTopic(convTopic);
+    const optRes = await client.subscribeTopic(shared.TOPICS.sessionsIndexTopic("/ws/old"), {
+      optional: true,
+    });
+    assert.equal(optRes, null);
+
+    // Reconnect should only resubscribe conversation:s1, NOT the failed optional topic.
+    sockets[0].readyState = 3;
+    sockets[0].onclose({ code: 1006, reason: "drop" });
+    await new Promise((r) => setTimeout(r, 35));
+    const beforeReopen = sent.length;
+    sockets[1].openNow();
+    const resubTopics = sent.slice(beforeReopen).map((m) => m.params.topic);
+    assert.deepEqual(resubTopics, [convTopic]);
+
+    client.disconnect();
+  });
+});
+
+describe("remote workspaces controls & store", () => {
+  it("validates remote URIs and classifies REMOTE_DISABLED / 403 errors", () => {
+    assert.equal(uiMod.validateRemoteUri("ssh://dev@host/repo").ok, true);
+    assert.equal(uiMod.validateRemoteUri("wsl://Ubuntu/home/dev/repo").ok, true);
+    assert.equal(uiMod.validateRemoteUri("docker://box/workspace").ok, true);
+    assert.equal(uiMod.validateRemoteUri("http://example.com/repo").ok, false);
+    assert.equal(uiMod.validateRemoteUri("ssh://bad\nuri").ok, false);
+    assert.equal(uiMod.validateRemoteUri("   ").ok, false);
+
+    const disabledErr = Object.assign(new Error("Remote workspaces are disabled"), {
+      code: "REMOTE_DISABLED",
+    });
+    const c1 = uiMod.classifyRemoteError(disabledErr);
+    assert.equal(c1.kind, "disabled");
+    assert.ok(c1.message.includes("--allow-remote"));
+
+    const c2 = uiMod.classifyRemoteError({ code: 403, message: "Forbidden" });
+    assert.equal(c2.kind, "disabled");
+
+    const c3 = uiMod.classifyRemoteError({ code: -32003, message: "denied" });
+    assert.equal(c3.kind, "disabled");
+
+    const c4 = uiMod.classifyRemoteError({ code: -32601, message: "Method not found" });
+    assert.equal(c4.kind, "unsupported");
+  });
+
+  it("handles list, connect, disabled rejection, and disconnect via REMOTE_CONTROL_METHODS", async () => {
+    const store = uiMod.useRemoteStore;
+    const calls = [];
+    const entries = [];
+    let allowRemote = false;
+
+    const fakeClient = {
+      invoke: async (method, params) => {
+        calls.push({ method, params });
+        if (method === shared.REMOTE_CONTROL_METHODS.REMOTE_LIST) {
+          return { enabled: allowRemote, workspaces: [...entries] };
+        }
+        if (method === shared.REMOTE_CONTROL_METHODS.REMOTE_CONNECT) {
+          if (!allowRemote) {
+            throw Object.assign(new Error("Remote workspaces are disabled on this server"), {
+              code: "REMOTE_DISABLED",
+            });
+          }
+          const created = {
+            workspaceKey: params.uri,
+            workspaceIdentity: params.uri,
+            kind: "ssh",
+            workspacePath: "/remote/repo",
+            ready: true,
+          };
+          entries.push(created);
+          return created;
+        }
+        if (method === shared.REMOTE_CONTROL_METHODS.REMOTE_DISCONNECT) {
+          const idx = entries.findIndex((e) => e.workspaceKey === params.workspaceKey);
+          if (idx >= 0) entries.splice(idx, 1);
+          return { ok: true, disconnected: idx >= 0, workspaceKey: params.workspaceKey };
+        }
+        throw new Error(`unexpected method ${method}`);
+      },
+    };
+
+    // Disabled state
+    await store.getState().refreshRemoteWorkspaces(fakeClient);
+    assert.equal(store.getState().enabled, false);
+    assert.equal(store.getState().errorKind, "disabled");
+    assert.ok(store.getState().errorMessage.includes("--allow-remote"));
+
+    const failedConnect = await store.getState().connectRemote(fakeClient, "ssh://u@h/repo");
+    assert.equal(failedConnect, null);
+    assert.equal(store.getState().errorKind, "disabled");
+
+    // Enabled connect + disconnect
+    allowRemote = true;
+    await store.getState().refreshRemoteWorkspaces(fakeClient);
+    assert.equal(store.getState().enabled, true);
+    assert.equal(store.getState().errorKind, null);
+
+    const connected = await store.getState().connectRemote(fakeClient, "ssh://u@h/repo", "/opt/openzcode");
+    assert.equal(connected.workspaceKey, "ssh://u@h/repo");
+    assert.equal(store.getState().workspaces.length, 1);
+
+    const disconnected = await store.getState().disconnectRemote(fakeClient, "ssh://u@h/repo");
+    assert.equal(disconnected, true);
+    assert.equal(store.getState().workspaces.length, 0);
+  });
+});
+
+describe("bot channels status/pairing & desktop update checks", () => {
+  it("sanitizes channels/status without exposing token, digest, or full IDs", () => {
+    const sanitized = uiMod.sanitizeChannelStatus({
+      bindingCount: 1,
+      activePairingCount: 2,
+      token: "SECRET-TOKEN",
+      digest: "deadbeef",
+      bindings: [
+        {
+          channel: "telegram",
+          userId: "1234567890",
+          chatId: "-100987654321",
+          sessionId: "abcdef1234567890",
+          boundAt: 1700000000000,
+          token: "LEAKED-TOKEN",
+          digest: "LEAKED-DIGEST",
+          code: "LEAKED-CODE",
+        },
+      ],
+    });
+
+    const serialized = JSON.stringify(sanitized);
+    assert.equal(serialized.includes("SECRET-TOKEN"), false);
+    assert.equal(serialized.includes("LEAKED-TOKEN"), false);
+    assert.equal(serialized.includes("LEAKED-DIGEST"), false);
+    assert.equal(serialized.includes("LEAKED-CODE"), false);
+    assert.equal(serialized.includes("1234567890"), false);
+    assert.equal(serialized.includes("-100987654321"), false);
+    assert.equal(sanitized.bindingCount, 1);
+    assert.equal(sanitized.activePairingCount, 2);
+    assert.equal(sanitized.bindings[0].maskedUserId, "12…890");
+    assert.equal(sanitized.bindings[0].sessionIdShort, "abcdef12");
+  });
+
+  it("normalizes pairing result and formats countdown TTL", () => {
+    const pairing = uiMod.normalizePairingResult(
+      { code: "ABC-123", ttlMs: 120_000, expiresAt: 1_000_000, channel: "feishu" },
+      880_000
+    );
+    assert.equal(pairing.code, "ABC-123");
+    assert.equal(pairing.channel, "feishu");
+    assert.equal(uiMod.normalizePairingResult({ code: "" }), null);
+    assert.equal(uiMod.formatCountdown(125_000), "2:05");
+    assert.equal(uiMod.formatCountdown(0), "已过期");
+    assert.equal(uiMod.formatCountdown(-500), "已过期");
+    assert.equal(uiMod.classifyChannelsError({ code: "METHOD_NOT_FOUND", message: "missing" }).kind, "unsupported");
+  });
+
+  it("allows only https:// release URLs and degrades gracefully in Web mode", () => {
+    assert.equal(
+      uiMod.sanitizeHttpsReleaseUrl("https://github.com/uzengo91/openzcode/releases/tag/v0.7.0"),
+      "https://github.com/uzengo91/openzcode/releases/tag/v0.7.0"
+    );
+    assert.equal(uiMod.sanitizeHttpsReleaseUrl("http://example.com/release"), null);
+    assert.equal(uiMod.sanitizeHttpsReleaseUrl("javascript:alert(1)"), null);
+    assert.equal(uiMod.sanitizeHttpsReleaseUrl("data:text/html,hi"), null);
+    assert.equal(uiMod.sanitizeHttpsReleaseUrl("file:///etc/passwd"), null);
+    assert.equal(uiMod.sanitizeHttpsReleaseUrl("https://ok.example/a\nb"), null);
+
+    const safeUpdate = uiMod.normalizeUpdateResult({
+      updateAvailable: true,
+      currentVersion: "0.6.0",
+      latestVersion: "0.7.0",
+      tagName: "v0.7.0",
+      releaseUrl: "https://github.com/uzengo91/openzcode/releases/tag/v0.7.0",
+    });
+    assert.equal(safeUpdate.updateAvailable, true);
+    assert.equal(safeUpdate.blockedUnsafeUrl, false);
+    assert.equal(safeUpdate.releaseUrl, "https://github.com/uzengo91/openzcode/releases/tag/v0.7.0");
+
+    const blockedUpdate = uiMod.normalizeUpdateResult({
+      updateAvailable: true,
+      currentVersion: "0.6.0",
+      latestVersion: "0.7.0",
+      releaseUrl: "http://evil.example/installer.exe",
+    });
+    assert.equal(blockedUpdate.releaseUrl, null);
+    assert.equal(blockedUpdate.blockedUnsafeUrl, true);
+
+    const webErr = uiMod.classifyUpdateError(
+      Object.assign(new Error("Method not found: app/checkUpdate"), { code: -32601 }),
+      "web"
+    );
+    assert.equal(webErr.kind, "unsupported");
+    assert.ok(webErr.message.includes("Web"));
+
+    const electronErr = uiMod.classifyUpdateError(new Error("network timeout"), "electron");
+    assert.equal(electronErr.kind, "error");
+    assert.equal(electronErr.message, "network timeout");
+  });
+
+  it("preserves WebSocket JSON-RPC error.data.code when rejecting", async () => {
+    class FakeWs {
+      constructor() {
+        this.readyState = 1;
+        this.onopen = null;
+        this.onmessage = null;
+        this.onerror = null;
+        this.onclose = null;
+      }
+      send(raw) {
+        const msg = JSON.parse(raw);
+        setTimeout(() => {
+          this.onmessage?.({
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: { code: -32003, message: "disabled", data: { code: "REMOTE_DISABLED" } },
+            }),
+          });
+        }, 0);
+      }
+      close() {}
+    }
+
+    const client = uiMod.createOpenZCodeClient({
+      mode: "web",
+      bridge: null,
+      location: { protocol: "http:", host: "127.0.0.1:4310", origin: "http://127.0.0.1:4310", search: "" },
+      WebSocketImpl: FakeWs,
+      autoReconnect: false,
+    });
+    client.connect();
+    await assert.rejects(
+      () => client.invoke(shared.REMOTE_CONTROL_METHODS.REMOTE_CONNECT, { uri: "ssh://a@b/c" }),
+      (err) => err.code === "REMOTE_DISABLED"
+    );
+    client.disconnect();
+  });
+
+  it("attaches top-level workspaceKey on non-control Web RPC calls when switched to a remote workspace", async () => {
+    const bodies = [];
+    const fetchImpl = async (_url, init) => {
+      bodies.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        text: async () => JSON.stringify({ ok: true, result: { ok: true } }),
+      };
+    };
+    const client = uiMod.createOpenZCodeClient({
+      mode: "web",
+      bridge: null,
+      location: { protocol: "http:", host: "127.0.0.1:4310", origin: "http://127.0.0.1:4310", search: "" },
+      fetchImpl,
+      autoReconnect: false,
+    });
+
+    client.setActiveWorkspaceKey("ssh://dev@host/repo");
+    assert.equal(client.getActiveWorkspaceKey(), "ssh://dev@host/repo");
+
+    await client.invoke(shared.LOCAL_PLATFORM_METHODS.FS_LIST, { path: "." });
+    await client.invoke(shared.REMOTE_CONTROL_METHODS.REMOTE_LIST, {});
+    await client.invoke(shared.CHANNELS_CONTROL_METHODS.CHANNELS_STATUS, {});
+    await client.invoke(shared.APP_CONTROL_METHODS.APP_CHECK_UPDATE, {});
+
+    assert.equal(bodies[0].workspaceKey, "ssh://dev@host/repo");
+    assert.equal("workspaceKey" in bodies[1], false);
+    assert.equal("workspaceKey" in bodies[2], false);
+    assert.equal("workspaceKey" in bodies[3], false);
+
+    client.setActiveWorkspaceKey(null);
+    await client.invoke(shared.LOCAL_PLATFORM_METHODS.FS_LIST, { path: "." });
+    assert.equal("workspaceKey" in bodies[4], false);
+  });
+});
+

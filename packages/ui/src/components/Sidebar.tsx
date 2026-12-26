@@ -7,6 +7,7 @@ import {
   IconBrain,
   IconClock,
   IconFork,
+  IconGlobe,
   IconGrid,
   IconLink,
   IconPlus,
@@ -124,6 +125,18 @@ export const Sidebar: React.FC<SidebarProps> = ({ client, width }) => {
           <span>Hooks</span>
         </button>
       </div>
+
+      <button
+        type="button"
+        className="quick-entry sidebar-remote-btn"
+        data-testid="remote-workspaces-btn"
+        aria-label="远程工作区"
+        title="远程工作区 (SSH / WSL / Docker)"
+        onClick={() => setActiveModal("remote")}
+      >
+        <IconGlobe size={13} />
+        <span>远程工作区</span>
+      </button>
 
       <input
         className="search-input"
