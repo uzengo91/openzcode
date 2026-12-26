@@ -4,7 +4,7 @@
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
-const { ChannelAuthStore } = require("./auth");
+const { ChannelAuthStore, safeEqualString } = require("./auth");
 const { ServerChannelBridge } = require("./bridge");
 const { ChannelHub } = require("./channel-hub");
 const { TelegramAdapter } = require("./adapters/telegram");
@@ -22,6 +22,7 @@ Attach IM bot adapters (Telegram / Feishu / WeChat webhook) to an existing @open
 Options:
       --server <url>             Existing @openzcode/server URL (default: ${DEFAULT_SERVER_URL})
       --token <token>            Server Bearer/query auth token (or env OPENZCODE_SERVER_TOKEN)
+      --admin-token <token>      Bearer token enabling GET /admin/status and POST /admin/pair (default: disabled)
       --config <dir>             Directory for channels-bindings.json (default: ~/.openzcode)
       --webhook-port <port>      Listen port for /webhook/{telegram,feishu,wechat} (0 = ephemeral)
       --webhook-host <host>      Host/interface for webhook listener (default: 127.0.0.1)
@@ -32,6 +33,7 @@ Options:
 
 Environment variables:
   OPENZCODE_SERVER_TOKEN
+  OPENZCODE_CHANNELS_ADMIN_TOKEN
   OPENZCODE_CHANNELS_ALLOWED_USERS   Comma-separated allowlist (prefer channel:userId)
   OPENZCODE_CHANNELS_ALLOWED_CHATS   Comma-separated allowlist (prefer channel:chatId)
   TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, TELEGRAM_POLLING (1/0)
@@ -59,6 +61,7 @@ function parseArgs(argv = []) {
   const opts = {
     server: DEFAULT_SERVER_URL,
     token: undefined,
+    adminToken: undefined,
     config: DEFAULT_CONFIG_DIR,
     webhookPort: null,
     webhookHost: "127.0.0.1",
@@ -88,6 +91,10 @@ function parseArgs(argv = []) {
       opts.token = nextValue(arg);
     } else if (arg.startsWith("--token=")) {
       opts.token = arg.slice("--token=".length);
+    } else if (arg === "--admin-token") {
+      opts.adminToken = nextValue(arg);
+    } else if (arg.startsWith("--admin-token=")) {
+      opts.adminToken = arg.slice("--admin-token=".length);
     } else if (arg === "--config") {
       opts.config = nextValue(arg);
     } else if (arg.startsWith("--config=")) {
@@ -116,15 +123,26 @@ function parseArgs(argv = []) {
   return opts;
 }
 
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, extraHeaders = {}) {
   const body = Buffer.from(JSON.stringify(payload), "utf8");
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": body.length,
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "no-store",
+    ...extraHeaders,
   });
   res.end(body);
+}
+
+function extractBearerToken(headers) {
+  const raw = headers && typeof headers.authorization === "string" ? headers.authorization : "";
+  if (!raw) return "";
+  const sp = raw.indexOf(" ");
+  if (sp <= 0) return "";
+  const scheme = raw.slice(0, sp);
+  if (scheme.toLowerCase() !== "bearer") return "";
+  return raw.slice(sp + 1).trim();
 }
 
 function readRawBody(req, maxBytes = DEFAULT_MAX_WEBHOOK_BODY_BYTES) {
@@ -160,12 +178,77 @@ function readRawBody(req, maxBytes = DEFAULT_MAX_WEBHOOK_BODY_BYTES) {
   });
 }
 
+async function readBoundedBodyOrReply(req, res, maxBodyBytes) {
+  try {
+    return await readRawBody(req, maxBodyBytes);
+  } catch (err) {
+    const status = err && typeof err.status === "number" ? err.status : 400;
+    if (status === 413) {
+      req.pause();
+      res.once("finish", () => {
+        req.destroy();
+      });
+    }
+    sendJson(res, status, {
+      ok: false,
+      error: status === 413 ? "payload_too_large" : "read_error",
+    });
+    return null;
+  }
+}
+
+function parsePairingOptions(rawBody) {
+  if (!rawBody || rawBody.length === 0) return { ok: true, options: {} };
+  const text = rawBody.toString("utf8").trim();
+  if (!text) return { ok: true, options: {} };
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return { ok: false, error: "invalid_json" };
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { ok: false, error: "invalid_body" };
+  }
+  const options = {};
+  if (body.channel !== undefined && body.channel !== null) {
+    if (typeof body.channel !== "string") {
+      return { ok: false, error: "invalid_options" };
+    }
+    const ch = body.channel.trim();
+    if (ch) options.channel = ch;
+  }
+  if (body.ttlMs !== undefined) {
+    if (typeof body.ttlMs !== "number" || !Number.isFinite(body.ttlMs) || body.ttlMs <= 0) {
+      return { ok: false, error: "invalid_options" };
+    }
+    options.ttlMs = body.ttlMs;
+  }
+  if (body.maxAttempts !== undefined) {
+    if (!Number.isInteger(body.maxAttempts) || body.maxAttempts < 1) {
+      return { ok: false, error: "invalid_options" };
+    }
+    options.maxAttempts = body.maxAttempts;
+  }
+  if (body.length !== undefined) {
+    if (!Number.isInteger(body.length) || body.length < 6 || body.length > 64) {
+      return { ok: false, error: "invalid_options" };
+    }
+    options.length = body.length;
+  }
+  return { ok: true, options };
+}
+
 /**
  * Create a lightweight HTTP webhook server routing `/webhook/telegram`,
- * `/webhook/feishu`, and `/webhook/wechat` with a strict body size cap (default 1 MiB).
+ * `/webhook/feishu`, and `/webhook/wechat` with a strict body size cap (default 1 MiB),
+ * plus optional Bearer-protected `/admin/status` (GET) and `/admin/pair` (POST)
+ * endpoints that stay disabled (404) when `adminToken` is not configured.
  */
 function createWebhookServer({
   adapters = {},
+  authStore = null,
+  adminToken = undefined,
   maxBodyBytes = DEFAULT_MAX_WEBHOOK_BODY_BYTES,
 } = {}) {
   const routes = new Map([
@@ -173,6 +256,8 @@ function createWebhookServer({
     ["/webhook/feishu", "feishu"],
     ["/webhook/wechat", "wechat"],
   ]);
+  const normalizedAdminToken =
+    typeof adminToken === "string" && adminToken.trim() ? adminToken.trim() : null;
 
   return http.createServer(async (req, res) => {
     let pathname = "/";
@@ -186,6 +271,44 @@ function createWebhookServer({
     const method = String(req.method || "GET").toUpperCase();
     if (method === "GET" && pathname === "/health") {
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (pathname === "/admin/status" || pathname === "/admin/pair") {
+      if (!normalizedAdminToken) {
+        sendJson(res, 404, { ok: false, error: "not_found" });
+        return;
+      }
+      const provided = extractBearerToken(req.headers);
+      if (!provided || !safeEqualString(provided, normalizedAdminToken)) {
+        sendJson(res, 401, { ok: false, error: "unauthorized" }, { "WWW-Authenticate": "Bearer" });
+        return;
+      }
+      if (!authStore) {
+        sendJson(res, 503, { ok: false, error: "auth_store_not_configured" });
+        return;
+      }
+      if (pathname === "/admin/status") {
+        if (method !== "GET") {
+          sendJson(res, 405, { ok: false, error: "method_not_allowed" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, ...authStore.getStatus() });
+        return;
+      }
+      if (method !== "POST") {
+        sendJson(res, 405, { ok: false, error: "method_not_allowed" });
+        return;
+      }
+      const rawBody = await readBoundedBodyOrReply(req, res, maxBodyBytes);
+      if (rawBody === null) return;
+      const parsedBody = parsePairingOptions(rawBody);
+      if (!parsedBody.ok) {
+        sendJson(res, 400, { ok: false, error: parsedBody.error });
+        return;
+      }
+      const pairing = authStore.generatePairingCode(parsedBody.options);
+      sendJson(res, 200, { ok: true, ...pairing });
       return;
     }
 
@@ -206,23 +329,8 @@ function createWebhookServer({
       return;
     }
 
-    let rawBody;
-    try {
-      rawBody = await readRawBody(req, maxBodyBytes);
-    } catch (err) {
-      const status = err && typeof err.status === "number" ? err.status : 400;
-      if (status === 413) {
-        req.pause();
-        res.once("finish", () => {
-          req.destroy();
-        });
-      }
-      sendJson(res, status, {
-        ok: false,
-        error: status === 413 ? "payload_too_large" : "read_error",
-      });
-      return;
-    }
+    const rawBody = await readBoundedBodyOrReply(req, res, maxBodyBytes);
+    if (rawBody === null) return;
 
     try {
       const result = await adapter.handleWebhook({
@@ -330,10 +438,15 @@ async function startChannelsFromArgs(
     log("Telegram long polling started");
   }
 
+  const rawAdminToken =
+    parsed.adminToken !== undefined ? parsed.adminToken : env.OPENZCODE_CHANNELS_ADMIN_TOKEN;
+  const adminToken =
+    typeof rawAdminToken === "string" && rawAdminToken.trim() ? rawAdminToken.trim() : undefined;
+
   let webhookServer = null;
   let webhookAddress = null;
   if (parsed.webhookPort !== null) {
-    webhookServer = createWebhookServer({ adapters });
+    webhookServer = createWebhookServer({ adapters, authStore, adminToken });
     await new Promise((resolve, reject) => {
       const onError = (err) => {
         webhookServer.removeListener("listening", onListening);
@@ -351,6 +464,9 @@ async function startChannelsFromArgs(
     const port = typeof addr === "object" && addr ? addr.port : parsed.webhookPort;
     webhookAddress = { host: parsed.webhookHost, port };
     log(`Webhook server listening on http://${parsed.webhookHost}:${port}`);
+    if (adminToken) {
+      log("Admin endpoints enabled (/admin/status, /admin/pair)");
+    }
   }
 
   const stop = async () => {

@@ -969,3 +969,537 @@ test("CLI supports --help and webhook server routes all channels while rejecting
     });
   }
 });
+
+// ---------------------------------------------------------------------------
+// 9. P2: Cross-session & stale interactionId local rejection (zero bridge calls)
+// ---------------------------------------------------------------------------
+
+test("ChannelHub blocks cross-session and stale /approve, /answer, and callback actions locally with zero bridge calls", async () => {
+  const dir = makeTempDir();
+  try {
+    const authStore = new ChannelAuthStore({
+      configDir: dir,
+      allowedUsers: ["telegram:u1"],
+    });
+    const bridge = makeFakeBridge();
+    const tg = makeFakeAdapter("telegram");
+    const hub = new ChannelHub({ authStore, bridge, adapters: { telegram: tg }, throttleMs: 0 });
+
+    const sessA = "sess_alpha_123456";
+    const sessB = "sess_beta_987654";
+    const origListSessions = bridge.listSessions.bind(bridge);
+    bridge.listSessions = async () => [
+      { id: sessA, title: "Alpha" },
+      { id: sessB, title: "Beta" },
+    ];
+    bridge.snapshots.set(
+      sessA,
+      shared.createEmptySnapshot({ sessionId: sessA, title: "Alpha" })
+    );
+    bridge.snapshots.set(
+      sessB,
+      shared.createEmptySnapshot({ sessionId: sessB, title: "Beta" })
+    );
+
+    // Track interactions belonging to sessA via v2/projection even when chat is routed to sessB.
+    authStore.setActiveSession("telegram", "c1", sessB);
+    hub.handleProjection(sessA, {
+      sessionId: sessA,
+      phase: "waiting_interaction",
+      pendingInteractions: [
+        { id: "perm_cross", kind: "permission", command: "rm -rf /tmp/x" },
+        { id: "q_cross", kind: "question", question: "Continue?" },
+      ],
+    });
+    assert.equal(hub._interactionOwners.get("perm_cross"), sessA);
+    assert.equal(hub._interactionOwners.get("q_cross"), sessA);
+
+    // Wrap all bridge methods to count ANY call during rejected operations.
+    let bridgeCallCount = 0;
+    const origGetCached = bridge.getCachedSnapshot.bind(bridge);
+    const origFindOwner = bridge.findSessionByInteractionId.bind(bridge);
+    const origResolve = bridge.resolveInteraction.bind(bridge);
+    bridge.getCachedSnapshot = (sid) => {
+      bridgeCallCount += 1;
+      return origGetCached(sid);
+    };
+    bridge.findSessionByInteractionId = (id) => {
+      bridgeCallCount += 1;
+      return origFindOwner(id);
+    };
+    bridge.resolveInteraction = async (sid, payload) => {
+      bridgeCallCount += 1;
+      return origResolve(sid, payload);
+    };
+
+    // 1. /approve perm_cross yes while on sessB -> rejected locally, 0 bridge calls.
+    const approveYes = await hub.handleInbound({
+      channel: "telegram",
+      msgId: "x1",
+      userId: "u1",
+      chatId: "c1",
+      text: "/approve perm_cross yes",
+    });
+    assert.equal(approveYes.ok, false);
+    assert.equal(approveYes.error, "cross_session_interaction");
+    assert.equal(approveYes.ownerSessionId, sessA);
+    assert.ok(approveYes.reply.includes(sessA.slice(0, 8)));
+    assert.match(approveYes.reply, /\/switch/);
+    assert.equal(bridgeCallCount, 0);
+
+    // 2. /approve perm_cross no -> rejected locally, 0 bridge calls.
+    const approveNo = await hub.handleInbound({
+      channel: "telegram",
+      msgId: "x2",
+      userId: "u1",
+      chatId: "c1",
+      text: "/approve perm_cross no",
+    });
+    assert.equal(approveNo.ok, false);
+    assert.equal(approveNo.error, "cross_session_interaction");
+    assert.equal(bridgeCallCount, 0);
+
+    // 3. /answer q_cross hello -> rejected locally, 0 bridge calls.
+    const answerRes = await hub.handleInbound({
+      channel: "telegram",
+      msgId: "x3",
+      userId: "u1",
+      chatId: "c1",
+      text: "/answer q_cross hello",
+    });
+    assert.equal(answerRes.ok, false);
+    assert.equal(answerRes.error, "cross_session_interaction");
+    assert.equal(answerRes.ownerSessionId, sessA);
+    assert.ok(answerRes.reply.includes(sessA.slice(0, 8)));
+    assert.match(answerRes.reply, /\/switch/);
+    assert.equal(bridgeCallCount, 0);
+
+    // 4. Button callback interactionAction -> rejected locally, 0 bridge calls.
+    const btnRes = await hub.handleInbound({
+      channel: "telegram",
+      msgId: "x4",
+      userId: "u1",
+      chatId: "c1",
+      interactionAction: { interactionId: "perm_cross", allow: true },
+    });
+    assert.equal(btnRes.ok, false);
+    assert.equal(btnRes.error, "cross_session_interaction");
+    assert.equal(btnRes.ownerSessionId, sessA);
+    assert.ok(btnRes.reply.includes(sessA.slice(0, 8)));
+    assert.match(btnRes.reply, /\/switch/);
+    assert.equal(bridgeCallCount, 0);
+
+    // 5. Explicit mismatched sessionId hint on button callback -> rejected locally, 0 bridge calls.
+    const hintRes = await hub.handleInbound({
+      channel: "telegram",
+      msgId: "x5",
+      userId: "u1",
+      chatId: "c1",
+      interactionAction: { interactionId: "perm_untracked", sessionId: sessA, allow: true },
+    });
+    assert.equal(hintRes.ok, false);
+    assert.equal(hintRes.error, "cross_session_interaction");
+    assert.equal(hintRes.ownerSessionId, sessA);
+    assert.equal(bridgeCallCount, 0);
+
+    // 6. handleInteraction also records ownership even when unrouted.
+    await hub.handleInteraction(sessA, { id: "perm_direct", kind: "permission", command: "ls" });
+    const directRes = await hub.handleInbound({
+      channel: "telegram",
+      msgId: "x6",
+      userId: "u1",
+      chatId: "c1",
+      text: "/approve perm_direct yes",
+    });
+    assert.equal(directRes.ok, false);
+    assert.equal(directRes.error, "cross_session_interaction");
+    assert.equal(bridgeCallCount, 0);
+
+    // 7. Cold-start fallback: unrecorded in _interactionOwners, present in another session's snapshot.
+    origGetCached(sessA).pendingInteractions = [{ id: "int_cold_other", kind: "permission" }];
+    const coldOther = await hub.handleInbound({
+      channel: "telegram",
+      msgId: "x7",
+      userId: "u1",
+      chatId: "c1",
+      text: "/approve int_cold_other yes",
+    });
+    assert.equal(coldOther.ok, false);
+    assert.equal(coldOther.error, "cross_session_interaction");
+    assert.equal(coldOther.ownerSessionId, sessA);
+    assert.equal(bridge.calls.filter((c) => c.op === "resolveInteraction").length, 0);
+
+    // 8. Cold-start same-session fallback: present in active sessB snapshot -> forwards normally.
+    origGetCached(sessB).pendingInteractions = [{ id: "int_cold_same", kind: "permission" }];
+    const coldSame = await hub.handleInbound({
+      channel: "telegram",
+      msgId: "x8",
+      userId: "u1",
+      chatId: "c1",
+      text: "/approve int_cold_same yes",
+    });
+    assert.equal(coldSame.ok, true);
+    assert.equal(coldSame.sessionId, sessB);
+    assert.equal(bridge.calls.filter((c) => c.op === "resolveInteraction").length, 1);
+
+    // 9. Switching to sessA allows resolving perm_cross normally.
+    await hub.handleInbound({ channel: "telegram", msgId: "x9", userId: "u1", chatId: "c1", text: `/switch ${sessA}` });
+    const afterSwitch = await hub.handleInbound({
+      channel: "telegram",
+      msgId: "x10",
+      userId: "u1",
+      chatId: "c1",
+      text: "/approve perm_cross yes",
+    });
+    assert.equal(afterSwitch.ok, true);
+    assert.equal(afterSwitch.sessionId, sessA);
+
+    // 10. Projection removing perm_cross clears owner and marks it stale (0 bridge calls on replay).
+    hub.handleProjection(sessA, {
+      sessionId: sessA,
+      phase: "running",
+      pendingInteractions: [{ id: "q_cross", kind: "question" }],
+    });
+    assert.equal(hub._interactionOwners.has("perm_cross"), false);
+    bridgeCallCount = 0;
+    const staleRes = await hub.handleInbound({
+      channel: "telegram",
+      msgId: "x11",
+      userId: "u1",
+      chatId: "c1",
+      text: "/approve perm_cross yes",
+    });
+    assert.equal(staleRes.ok, false);
+    assert.equal(staleRes.error, "interaction_expired");
+    assert.equal(bridgeCallCount, 0);
+
+    // 11. Session deletion clears remaining interactions and blocks stale replays.
+    hub.handleProjection(sessA, { deleted: true });
+    assert.equal(hub._interactionOwners.has("q_cross"), false);
+    assert.equal(hub._interactionOwners.has("perm_direct"), false);
+    const deletedRes = await hub.handleInbound({
+      channel: "telegram",
+      msgId: "x12",
+      userId: "u1",
+      chatId: "c1",
+      text: "/answer q_cross still here?",
+    });
+    assert.equal(deletedRes.ok, false);
+    assert.equal(deletedRes.error, "interaction_expired");
+    assert.equal(bridgeCallCount, 0);
+
+    // Restore original listSessions cleanly.
+    bridge.listSessions = origListSessions;
+    hub.dispose();
+    assert.equal(hub._interactionOwners.size, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 10. P1: ChannelAuthStore.getStatus() sanitization
+// ---------------------------------------------------------------------------
+
+test("ChannelAuthStore.getStatus returns sanitized bindings and activePairingCount without leaking codes or digests", () => {
+  const dir = makeTempDir();
+  let nowMs = 1_700_000_000_000;
+  try {
+    const store = new ChannelAuthStore({
+      configDir: dir,
+      pairingTtlMs: 60_000,
+      now: () => nowMs,
+    });
+
+    store.bind({ channel: "telegram", userId: "u1", chatId: "c1", pairedAt: 111 });
+    store.bind({ channel: "feishu", userId: "u2", chatId: "c2", pairedAt: 222 });
+    store.setActiveSession("feishu", "c2", "sess_active_1");
+
+    const expiringSoon = store.generatePairingCode({ ttlMs: 5_000 });
+    const stillActive = store.generatePairingCode({ ttlMs: 60_000, channel: "telegram" });
+
+    nowMs += 10_000;
+    const status = store.getStatus();
+    assert.equal(status.bindingCount, 2);
+    assert.equal(status.activePairingCount, 1);
+    assert.deepEqual(status.bindings, [
+      { channel: "telegram", userId: "u1", chatId: "c1", boundAt: 111 },
+      { channel: "feishu", userId: "u2", chatId: "c2", sessionId: "sess_active_1", boundAt: 222 },
+    ]);
+    assert.equal("sessionId" in status.bindings[0], false);
+
+    // Must never leak pairing code plaintext or SHA-256 digests.
+    const serialized = JSON.stringify(status);
+    for (const secret of [expiringSoon.code, stillActive.code]) {
+      const hex = crypto.createHash("sha256").update(secret, "utf8").digest("hex");
+      const b64 = crypto.createHash("sha256").update(secret, "utf8").digest("base64");
+      assert.equal(serialized.includes(secret), false);
+      assert.equal(serialized.includes(hex), false);
+      assert.equal(serialized.includes(b64), false);
+    }
+    assert.equal("pairingCodes" in status, false);
+    assert.equal("digest" in status, false);
+
+    // Mutating returned object does not affect internal state.
+    status.bindings[0].userId = "mutated";
+    assert.equal(store.getStatus().bindings[0].userId, "u1");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 11. P1: CLI --admin-token, /admin/status (GET), and /admin/pair (POST)
+// ---------------------------------------------------------------------------
+
+test("Webhook server keeps /admin/status and /admin/pair disabled by default and protects them with timingSafeEqual Bearer token when configured", async () => {
+  const dir = makeTempDir();
+  const servers = [];
+  const startServer = async (opts) => {
+    const srv = createWebhookServer(opts);
+    servers.push(srv);
+    await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    return `http://127.0.0.1:${srv.address().port}`;
+  };
+
+  try {
+    const parsed = parseArgs(["--admin-token", "tok_alpha", "--webhook-port", "4010"]);
+    assert.equal(parsed.adminToken, "tok_alpha");
+    assert.equal(parseArgs(["--admin-token=tok_beta"]).adminToken, "tok_beta");
+    assert.throws(() => parseArgs(["--admin-token"]), /Missing value/);
+
+    const helpLogs = [];
+    await startChannelsFromArgs(["--help"], {
+      log: (line) => helpLogs.push(line),
+      registerSignals: false,
+    });
+    assert.match(helpLogs.join("\n"), /--admin-token/);
+
+    const authStore = new ChannelAuthStore({ configDir: dir });
+    authStore.bind({ channel: "telegram", userId: "u1", chatId: "c1", pairedAt: 1234 });
+    authStore.setActiveSession("telegram", "c1", "sess_1");
+
+    // 1. Default closed (no adminToken and whitespace-only adminToken -> 404).
+    const disabledBase = await startServer({ adapters: {}, authStore });
+    assert.equal((await fetch(`${disabledBase}/admin/status`)).status, 404);
+    assert.equal(
+      (
+        await fetch(`${disabledBase}/admin/pair`, {
+          method: "POST",
+          headers: { Authorization: "Bearer anything" },
+        })
+      ).status,
+      404
+    );
+    const blankBase = await startServer({ adapters: {}, authStore, adminToken: "   " });
+    assert.equal((await fetch(`${blankBase}/admin/status`)).status, 404);
+    assert.equal(authStore.getStatus().activePairingCount, 0);
+
+    // 2. Enabled with Bearer adminToken.
+    const adminToken = "super-secret-admin-token-42";
+    const base = await startServer({ adapters: {}, authStore, adminToken });
+
+    // Missing / wrong scheme / wrong token -> 401.
+    const missingAuth = await fetch(`${base}/admin/status`);
+    assert.equal(missingAuth.status, 401);
+    assert.equal(missingAuth.headers.get("www-authenticate"), "Bearer");
+
+    assert.equal(
+      (
+        await fetch(`${base}/admin/status`, {
+          headers: { Authorization: `Basic ${adminToken}` },
+        })
+      ).status,
+      401
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/admin/pair`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}-wrong` },
+        })
+      ).status,
+      401
+    );
+    assert.equal(authStore.getStatus().activePairingCount, 0);
+
+    // Wrong HTTP methods after auth -> 405.
+    assert.equal(
+      (
+        await fetch(`${base}/admin/status`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        })
+      ).status,
+      405
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/admin/pair`, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        })
+      ).status,
+      405
+    );
+
+    // POST /admin/pair with default empty body.
+    const pair1Res = await fetch(`${base}/admin/pair`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(pair1Res.status, 200);
+    assert.equal(pair1Res.headers.get("cache-control"), "no-store");
+    const pair1 = await pair1Res.json();
+    assert.equal(pair1.ok, true);
+    assert.equal(pair1.code.length, 8);
+    assert.equal(pair1.channel, null);
+
+    // POST /admin/pair with scoped options.
+    const pair2Res = await fetch(`${base}/admin/pair`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ channel: "telegram", ttlMs: 30_000, maxAttempts: 2, length: 10 }),
+    });
+    assert.equal(pair2Res.status, 200);
+    const pair2 = await pair2Res.json();
+    assert.equal(pair2.ok, true);
+    assert.equal(pair2.code.length, 10);
+    assert.equal(pair2.channel, "telegram");
+    assert.equal(pair2.maxAttempts, 2);
+    assert.equal(pair2.ttlMs, 30_000);
+
+    // Validation failures -> 400 and oversized body -> 413.
+    assert.equal(
+      (
+        await fetch(`${base}/admin/pair`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: "{bad-json",
+        })
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/admin/pair`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ maxAttempts: 0 }),
+        })
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/admin/pair`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify([]),
+        })
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/admin/pair`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: "x".repeat(1024 * 1024 + 64),
+        })
+      ).status,
+      413
+    );
+
+    // GET /admin/status returns sanitized summary without leaking generated codes or digests.
+    const statusRes = await fetch(`${base}/admin/status`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(statusRes.status, 200);
+    const statusRaw = await statusRes.text();
+    const statusBody = JSON.parse(statusRaw);
+    assert.equal(statusBody.ok, true);
+    assert.equal(statusBody.bindingCount, 1);
+    assert.equal(statusBody.activePairingCount, 2);
+    assert.deepEqual(statusBody.bindings, [
+      { channel: "telegram", userId: "u1", chatId: "c1", sessionId: "sess_1", boundAt: 1234 },
+    ]);
+    for (const code of [pair1.code, pair2.code]) {
+      assert.equal(statusRaw.includes(code), false);
+      assert.equal(statusRaw.includes(crypto.createHash("sha256").update(code, "utf8").digest("hex")), false);
+    }
+
+    // Generated code actually works for pairing.
+    const paired = authStore.pair({ code: pair2.code, channel: "telegram", userId: "u9", chatId: "c9" });
+    assert.equal(paired.ok, true);
+
+    // Missing authStore -> 503 after valid auth (401 on invalid auth).
+    const noStoreBase = await startServer({ adapters: {}, adminToken });
+    assert.equal((await fetch(`${noStoreBase}/admin/status`)).status, 401);
+    assert.equal(
+      (
+        await fetch(`${noStoreBase}/admin/status`, {
+          headers: { Authorization: `Bearer ${adminToken}` },
+        })
+      ).status,
+      503
+    );
+
+    // startChannelsFromArgs wires --admin-token without logging it, and empty flag overrides env.
+    const startLogs = [];
+    const started = await startChannelsFromArgs(
+      ["--config", dir, "--webhook-port", "0", "--no-ws", "--admin-token", adminToken],
+      { env: {}, log: (l) => startLogs.push(l), registerSignals: false }
+    );
+    try {
+      const startedBase = `http://${started.webhookAddress.host}:${started.webhookAddress.port}`;
+      assert.equal(startLogs.join("\n").includes(adminToken), false);
+      assert.equal(
+        (
+          await fetch(`${startedBase}/admin/status`, {
+            headers: { Authorization: `Bearer ${adminToken}` },
+          })
+        ).status,
+        200
+      );
+    } finally {
+      await started.stop();
+    }
+
+    const overridden = await startChannelsFromArgs(
+      ["--config", dir, "--webhook-port", "0", "--no-ws", "--admin-token", ""],
+      {
+        env: { OPENZCODE_CHANNELS_ADMIN_TOKEN: adminToken },
+        log: () => {},
+        registerSignals: false,
+      }
+    );
+    try {
+      const ovBase = `http://${overridden.webhookAddress.host}:${overridden.webhookAddress.port}`;
+      assert.equal(
+        (
+          await fetch(`${ovBase}/admin/status`, {
+            headers: { Authorization: `Bearer ${adminToken}` },
+          })
+        ).status,
+        404
+      );
+    } finally {
+      await overridden.stop();
+    }
+  } finally {
+    await Promise.all(
+      servers.map(
+        (srv) =>
+          new Promise((resolve) => {
+            srv.close(resolve);
+            if (typeof srv.closeAllConnections === "function") srv.closeAllConnections();
+          })
+      )
+    );
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

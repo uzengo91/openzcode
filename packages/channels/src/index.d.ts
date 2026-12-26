@@ -65,6 +65,20 @@ export function safeEqualDigest(candidate: string, expectedDigest: Buffer): bool
 export function generatePairingCode(length?: number): string;
 export function normalizePairingCode(code: string): string;
 
+export interface ChannelStatusBinding {
+  channel: string;
+  userId: string;
+  chatId: string;
+  sessionId?: string;
+  boundAt: number;
+}
+
+export interface ChannelAuthStatus {
+  bindingCount: number;
+  bindings: ChannelStatusBinding[];
+  activePairingCount: number;
+}
+
 export class ChannelAuthStore {
   readonly configDir: string | null;
   readonly filePath: string | null;
@@ -84,6 +98,7 @@ export class ChannelAuthStore {
   getActiveSession(channel: string, chatId: string): string | null;
   setActiveSession(channel: string, chatId: string, sessionId: string | null): void;
   listBindings(): ChannelBinding[];
+  getStatus(): ChannelAuthStatus;
   getSessionRoutes(): Array<{ channel: string; chatId: string; sessionId: string }>;
 }
 
@@ -210,6 +225,7 @@ export interface InboundResult {
   command?: string;
   action?: string;
   sessionId?: string;
+  ownerSessionId?: string;
   queued?: boolean;
   mode?: string;
   sessions?: Array<Record<string, unknown>>;
@@ -252,12 +268,18 @@ export class ChannelHub {
     throttleMs?: number;
     dedupMaxSize?: number;
     dedupTtlMs?: number;
+    staleInteractionsMax?: number;
     now?: () => number;
     onError?: (err: unknown) => void;
   });
   registerAdapter(name: string, adapter: ChannelAdapter): this;
   getAdapter(name: string): ChannelAdapter | null;
-  handleProjection(sessionId: string, snapshot: Record<string, unknown>): void;
+  clearSessionInteractions(sessionId: string, options?: { markStale?: boolean }): void;
+  handleProjection(
+    sessionId: string,
+    snapshot: Record<string, unknown> | null | undefined,
+    frame?: Record<string, unknown>
+  ): void;
   handleInteraction(sessionId: string, interaction: Record<string, unknown>): Promise<void>;
   handleInbound(msg: InboundMessage): Promise<InboundResult>;
   dispose(): void;
@@ -360,6 +382,7 @@ export class WeChatWebhookAdapter implements ChannelAdapter {
 export interface ParsedChannelCliArgs {
   server: string;
   token?: string;
+  adminToken?: string;
   config: string;
   webhookPort: number | null;
   webhookHost: string;
@@ -372,6 +395,8 @@ export interface ParsedChannelCliArgs {
 export function parseArgs(argv?: string[]): ParsedChannelCliArgs;
 export function createWebhookServer(options?: {
   adapters?: Record<string, ChannelAdapter> | Map<string, ChannelAdapter>;
+  authStore?: ChannelAuthStore | null;
+  adminToken?: string;
   maxBodyBytes?: number;
 }): Server;
 export function startChannelsFromArgs(
