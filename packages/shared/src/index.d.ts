@@ -44,7 +44,7 @@ export type CommandType =
   | "setGoal"
   | "applyFileRewind";
 
-export type PlatformMethod =
+export type LocalPlatformMethod =
   | "fs/list"
   | "fs/read"
   | "git/status"
@@ -53,9 +53,34 @@ export type PlatformMethod =
   | "terminal/write"
   | "terminal/resize"
   | "terminal/kill"
+  | "terminal/list"
   | "terminal/data"
+  | "terminal/exit"
   | "workspace/pick"
   | "app/state";
+
+export type EngineExtensionMethod =
+  | "checkpoint/list"
+  | "checkpoint/rewound"
+  | "sandbox/status";
+
+export type RemoteControlMethod =
+  | "remote/list"
+  | "remote/connect"
+  | "remote/disconnect";
+
+export type ChannelsControlMethod =
+  | "channels/status"
+  | "channels/pair";
+
+export type AppControlMethod = "app/checkUpdate";
+
+export type PlatformMethod =
+  | LocalPlatformMethod
+  | EngineExtensionMethod
+  | RemoteControlMethod
+  | ChannelsControlMethod
+  | AppControlMethod;
 
 export interface WorkspaceScope {
   kind?: "local" | string;
@@ -440,6 +465,44 @@ export function applyProjectionFrame(
 ): ApplyFrameResult;
 
 // platform.js
+export const LOCAL_PLATFORM_METHODS: Readonly<{
+  FS_LIST: "fs/list";
+  FS_READ: "fs/read";
+  GIT_STATUS: "git/status";
+  GIT_DIFF: "git/diff";
+  TERMINAL_CREATE: "terminal/create";
+  TERMINAL_WRITE: "terminal/write";
+  TERMINAL_RESIZE: "terminal/resize";
+  TERMINAL_KILL: "terminal/kill";
+  TERMINAL_LIST: "terminal/list";
+  TERMINAL_DATA: "terminal/data";
+  TERMINAL_EXIT: "terminal/exit";
+  WORKSPACE_PICK: "workspace/pick";
+  APP_STATE: "app/state";
+}>;
+export const LOCAL_PLATFORM_METHOD_LIST: readonly LocalPlatformMethod[];
+export const LOCAL_PLATFORM_METHOD_SET: Set<string>;
+export const ENGINE_EXTENSION_METHODS: Readonly<{
+  CHECKPOINT_LIST: "checkpoint/list";
+  CHECKPOINT_REWOUND: "checkpoint/rewound";
+  SANDBOX_STATUS: "sandbox/status";
+}>;
+export const ENGINE_EXTENSION_METHOD_SET: Set<string>;
+export const REMOTE_CONTROL_METHODS: Readonly<{
+  REMOTE_LIST: "remote/list";
+  REMOTE_CONNECT: "remote/connect";
+  REMOTE_DISCONNECT: "remote/disconnect";
+}>;
+export const REMOTE_CONTROL_METHOD_SET: Set<string>;
+export const CHANNELS_CONTROL_METHODS: Readonly<{
+  CHANNELS_STATUS: "channels/status";
+  CHANNELS_PAIR: "channels/pair";
+}>;
+export const CHANNELS_CONTROL_METHOD_SET: Set<string>;
+export const APP_CONTROL_METHODS: Readonly<{
+  APP_CHECK_UPDATE: "app/checkUpdate";
+}>;
+export const APP_CONTROL_METHOD_SET: Set<string>;
 export const PLATFORM_METHODS: Readonly<{
   FS_LIST: "fs/list";
   FS_READ: "fs/read";
@@ -449,10 +512,24 @@ export const PLATFORM_METHODS: Readonly<{
   TERMINAL_WRITE: "terminal/write";
   TERMINAL_RESIZE: "terminal/resize";
   TERMINAL_KILL: "terminal/kill";
+  TERMINAL_LIST: "terminal/list";
   TERMINAL_DATA: "terminal/data";
+  TERMINAL_EXIT: "terminal/exit";
   WORKSPACE_PICK: "workspace/pick";
   APP_STATE: "app/state";
+  CHECKPOINT_LIST: "checkpoint/list";
+  CHECKPOINT_REWOUND: "checkpoint/rewound";
+  SANDBOX_STATUS: "sandbox/status";
+  REMOTE_LIST: "remote/list";
+  REMOTE_CONNECT: "remote/connect";
+  REMOTE_DISCONNECT: "remote/disconnect";
+  CHANNELS_STATUS: "channels/status";
+  CHANNELS_PAIR: "channels/pair";
+  APP_CHECK_UPDATE: "app/checkUpdate";
 }>;
 export const PLATFORM_METHOD_LIST: readonly PlatformMethod[];
 export const PLATFORM_METHOD_SET: Set<string>;
+export function isLocalPlatformMethod(method: unknown): method is LocalPlatformMethod;
+export function isRemoteControlMethod(method: unknown): method is RemoteControlMethod;
+export function isChannelsControlMethod(method: unknown): method is ChannelsControlMethod;
 export function isPlatformMethod(method: unknown): method is PlatformMethod;
