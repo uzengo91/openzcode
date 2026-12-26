@@ -1018,3 +1018,50 @@ test("app-server subprocess: v2/command, v2/subscribe, legacy session/* compatib
 test("agent/loop exports runAgentTurn", () => {
   assert.equal(typeof runAgentTurn, "function");
 });
+
+test("cli entrypoint: --version is 0.6.0, --help, --web --help, and --channels --help work", () => {
+  const cliEntry = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/index.js");
+  const cliPkg = require("../package.json");
+  const { VERSION } = require("../src/version");
+  assert.equal(cliPkg.version, "0.6.0");
+  assert.equal(VERSION, "0.6.0");
+
+  const runCli = (args) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [cliEntry, ...args], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (d) => (stdout += d));
+      child.stderr.on("data", (d) => (stderr += d));
+      child.on("error", reject);
+      child.on("exit", (code) => resolve({ code, stdout, stderr }));
+    });
+
+  return (async () => {
+    const ver = await runCli(["--version"]);
+    assert.equal(ver.code, 0, ver.stderr);
+    assert.equal(ver.stdout.trim(), "OpenZCode 0.6.0");
+
+    const help = await runCli(["--help"]);
+    assert.equal(help.code, 0, help.stderr);
+    assert.match(help.stdout, /v0\.6\.0/);
+    assert.match(help.stdout, /--channels/);
+    assert.match(help.stdout, /--allow-remote/);
+
+    const webHelp = await runCli(["--web", "--help"]);
+    assert.equal(webHelp.code, 0, webHelp.stderr);
+    assert.match(webHelp.stdout, /Usage: openzcode-server/);
+    assert.match(webHelp.stdout, /--allowed-workspaces/);
+    assert.match(webHelp.stdout, /--allow-remote/);
+    assert.match(webHelp.stdout, /--open/);
+    assert.match(webHelp.stdout, /--no-open/);
+
+    const chHelp = await runCli(["--channels", "--help"]);
+    assert.equal(chHelp.code, 0, chHelp.stderr);
+    assert.match(chHelp.stdout, /Usage: openzcode-channels/);
+  })();
+});

@@ -1,7 +1,13 @@
 "use strict";
 
 const { createOpenZCodeServer, DEFAULT_MAX_HTTP_BODY_BYTES } = require("./server");
-const { startServerFromArgs, parseArgs, DEFAULT_CLI_PORT } = require("./cli");
+const {
+  startServerFromArgs,
+  parseArgs,
+  buildBrowserOpenCommand,
+  openBrowser,
+  DEFAULT_CLI_PORT,
+} = require("./cli");
 const {
   isLoopbackHost,
   generateToken,
@@ -32,6 +38,8 @@ module.exports = {
   DEFAULT_MAX_HTTP_BODY_BYTES,
   startServerFromArgs,
   parseArgs,
+  buildBrowserOpenCommand,
+  openBrowser,
   DEFAULT_CLI_PORT,
   isLoopbackHost,
   generateToken,
