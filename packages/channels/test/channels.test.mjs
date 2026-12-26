@@ -1503,3 +1503,112 @@ test("Webhook server keeps /admin/status and /admin/pair disabled by default and
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("ChannelAuthStore shares salted pairing code digests across instances with atomic consume, expiry, maxAttempts, and legacy compatibility", () => {
+  const dir = makeTempDir();
+  let nowMs = 1_750_000_000_000;
+  try {
+    const bindingsPath = path.join(dir, BINDINGS_FILENAME);
+    const storeA = new ChannelAuthStore({ configDir: dir, now: () => nowMs });
+    const storeB = new ChannelAuthStore({ configDir: dir, now: () => nowMs });
+
+    // 1. storeA issues a pairing code; persisted file contains only salted digest and 0600 mode.
+    const issued = storeA.generatePairingCode({ channel: "telegram", ttlMs: 30_000, maxAttempts: 3 });
+    assert.equal(fs.existsSync(bindingsPath), true);
+    if (process.platform !== "win32") {
+      const mode = fs.statSync(bindingsPath).mode & 0o777;
+      assert.equal(mode, 0o600, `Expected 0600 permissions, got ${mode.toString(8)}`);
+    }
+    const diskRaw = fs.readFileSync(bindingsPath, "utf8");
+    const diskJson = JSON.parse(diskRaw);
+    assert.equal(diskRaw.includes(issued.code), false, "plaintext pairing code must never hit disk");
+    assert.equal(diskJson.pairingCodes.length, 1);
+    assert.equal("code" in diskJson.pairingCodes[0], false);
+    assert.match(diskJson.pairingCodes[0].salt, /^[0-9a-f]{32}$/);
+    assert.match(diskJson.pairingCodes[0].digest, /^[0-9a-f]{64}$/);
+    assert.equal(diskJson.pairingCodes[0].channel, "telegram");
+    assert.equal(diskJson.pairingCodes[0].createdAt, nowMs);
+    assert.equal(diskJson.pairingCodes[0].expiresAt, nowMs + 30_000);
+    assert.equal(diskJson.pairingCodes[0].attempts, 0);
+    assert.equal(diskJson.pairingCodes[0].maxAttempts, 3);
+
+    // 2. storeB sees sanitized activePairingCount without leaking code, digest, or salt.
+    const statusB1 = storeB.getStatus();
+    assert.equal(statusB1.activePairingCount, 1);
+    assert.equal(statusB1.bindingCount, 0);
+    const statusB1Json = JSON.stringify(statusB1);
+    assert.equal(statusB1Json.includes(issued.code), false);
+    assert.equal(statusB1Json.includes(diskJson.pairingCodes[0].digest), false);
+    assert.equal(statusB1Json.includes(diskJson.pairingCodes[0].salt), false);
+    assert.equal(statusB1Json.includes("digest"), false);
+    assert.equal(statusB1Json.includes("salt"), false);
+
+    // 3. storeB.bind() preserves storeA's pending pairing code on disk.
+    storeB.bind({ channel: "feishu", userId: "existing_u", chatId: "existing_c" });
+    const statusA1 = storeA.getStatus();
+    assert.equal(statusA1.bindingCount, 1);
+    assert.equal(statusA1.activePairingCount, 1);
+
+    // 4. storeB.pair({ code }) succeeds, atomically consumes the code, and prevents replay.
+    const pairOk = storeB.pair({
+      code: issued.code.toLowerCase(),
+      channel: "telegram",
+      userId: "new_u",
+      chatId: "new_c",
+    });
+    assert.equal(pairOk.ok, true);
+    assert.equal(storeA.isAuthorized({ channel: "telegram", userId: "new_u", chatId: "new_c" }), true);
+    const statusA2 = storeA.getStatus();
+    assert.equal(statusA2.bindingCount, 2);
+    assert.equal(statusA2.activePairingCount, 0);
+    assert.equal(
+      storeA.pair({ code: issued.code, channel: "telegram", userId: "replay_u", chatId: "replay_c" }).ok,
+      false
+    );
+    const diskAfterConsume = JSON.parse(fs.readFileSync(bindingsPath, "utf8"));
+    assert.equal(diskAfterConsume.pairingCodes.length, 0);
+
+    // 5. Cross-instance expiry prunes from disk.
+    const exp = storeA.generatePairingCode({ channel: "telegram", ttlMs: 5_000 });
+    nowMs += 6_000;
+    const expRes = storeB.pair({ code: exp.code, channel: "telegram", userId: "u_exp", chatId: "c_exp" });
+    assert.equal(expRes.ok, false);
+    assert.equal(expRes.reason, "expired");
+    assert.equal(storeA.getStatus().activePairingCount, 0);
+    assert.equal(JSON.parse(fs.readFileSync(bindingsPath, "utf8")).pairingCodes.length, 0);
+
+    // 6. Cross-instance maxAttempts persists failed attempts and removes exhausted code.
+    const limited = storeA.generatePairingCode({ channel: "wechat", ttlMs: 60_000, maxAttempts: 2 });
+    const miss1 = storeB.pair({ code: "WRNG0001", channel: "wechat", userId: "u_w", chatId: "c_w" });
+    assert.equal(miss1.ok, false);
+    assert.equal(miss1.reason, "invalid_code");
+    assert.equal(JSON.parse(fs.readFileSync(bindingsPath, "utf8")).pairingCodes[0].attempts, 1);
+    const miss2 = storeA.pair({ code: "WRNG0002", channel: "wechat", userId: "u_w", chatId: "c_w" });
+    assert.equal(miss2.ok, false);
+    assert.equal(miss2.reason, "max_attempts_exceeded");
+    assert.equal(JSON.parse(fs.readFileSync(bindingsPath, "utf8")).pairingCodes.length, 0);
+    assert.equal(
+      storeB.pair({ code: limited.code, channel: "wechat", userId: "u_w", chatId: "c_w" }).ok,
+      false
+    );
+
+    // 7. Backward compatibility with legacy file lacking `pairingCodes`.
+    fs.writeFileSync(
+      bindingsPath,
+      JSON.stringify({
+        version: 1,
+        bindings: [{ channel: "telegram", userId: "legacy_u", chatId: "legacy_c", pairedAt: 1000 }],
+        sessions: { "telegram:legacy_c": "sess_legacy" },
+      }),
+      "utf8"
+    );
+    const legacyStore = new ChannelAuthStore({ configDir: dir, now: () => nowMs });
+    assert.equal(legacyStore.getStatus().bindingCount, 1);
+    assert.equal(legacyStore.getStatus().activePairingCount, 0);
+    assert.equal(legacyStore.isAuthorized({ channel: "telegram", userId: "legacy_u", chatId: "legacy_c" }), true);
+    assert.equal(legacyStore.getActiveSession("telegram", "legacy_c"), "sess_legacy");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

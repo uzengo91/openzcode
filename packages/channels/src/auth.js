@@ -13,8 +13,18 @@ const DEFAULT_USER_WINDOW_MS = 10 * 60 * 1000;
 const BINDINGS_FILENAME = "channels-bindings.json";
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
+const PAIRING_DIGEST_HEX_RE = /^[0-9a-f]{64}$/;
+const PAIRING_SALT_HEX_RE = /^[0-9a-f]{16,128}$/;
+
 function sha256Buffer(value) {
   return crypto.createHash("sha256").update(String(value), "utf8").digest();
+}
+
+function hashPairingCode(normalizedCode, saltHex) {
+  return crypto
+    .createHmac("sha256", Buffer.from(saltHex, "hex"))
+    .update(String(normalizedCode), "utf8")
+    .digest();
 }
 
 /**
@@ -34,6 +44,16 @@ function safeEqualDigest(candidate, expectedDigest) {
   if (typeof candidate !== "string" || !candidate) return false;
   if (!Buffer.isBuffer(expectedDigest) || expectedDigest.length !== 32) return false;
   return crypto.timingSafeEqual(sha256Buffer(candidate), expectedDigest);
+}
+
+/**
+ * Constant-time comparison between a normalized pairing code and a salted HMAC-SHA256 digest.
+ */
+function safeEqualPairingDigest(normalizedCode, saltHex, expectedDigest) {
+  if (typeof normalizedCode !== "string" || !normalizedCode) return false;
+  if (typeof saltHex !== "string" || !PAIRING_SALT_HEX_RE.test(saltHex)) return false;
+  if (!Buffer.isBuffer(expectedDigest) || expectedDigest.length !== 32) return false;
+  return crypto.timingSafeEqual(hashPairingCode(normalizedCode, saltHex), expectedDigest);
 }
 
 function normalizeId(value) {
@@ -129,8 +149,9 @@ function atomicWriteJson0600(filePath, data) {
 
 /**
  * Default-deny channel authorization store supporting explicit allowlists,
- * single-use expiring rate-limited pairing codes verified with `timingSafeEqual`,
- * and `0600` atomic binding/session persistence.
+ * single-use expiring rate-limited pairing codes verified with `timingSafeEqual`
+ * (persisted only as salted HMAC-SHA256 digests so `--web` and `--channels` share
+ * pairing state without storing plaintext codes), and `0600` atomic persistence.
  */
 class ChannelAuthStore {
   constructor(options = {}) {
@@ -166,7 +187,7 @@ class ChannelAuthStore {
     this.bindings = new Map();
     /** @type {Map<string, string>} chatKey -> sessionId */
     this.sessions = new Map();
-    /** @type {Array<{ id: string, digest: Buffer, expiresAt: number, maxAttempts: number, attempts: number, channel: string | null }>} */
+    /** @type {Array<{ id: string, salt: string, digest: Buffer, createdAt: number, expiresAt: number, maxAttempts: number, attempts: number, channel: string | null }>} */
     this._pairingCodes = [];
     /** @type {Map<string, number[]>} */
     this._userFailures = new Map();
@@ -176,13 +197,22 @@ class ChannelAuthStore {
     }
   }
 
+  _reloadFromDisk() {
+    if (!this.filePath) return;
+    this.load();
+  }
+
   load() {
+    this.bindings.clear();
+    this.sessions.clear();
+    this._pairingCodes = [];
+
     if (!this.filePath || !fs.existsSync(this.filePath)) return;
     let raw;
     try {
       raw = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
     } catch {
-      // Corrupt state fails closed with empty bindings.
+      // Corrupt state fails closed with empty bindings/pairing codes.
       return;
     }
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
@@ -212,6 +242,37 @@ class ChannelAuthStore {
         this.sessions.set(key, sid);
       }
     }
+
+    // Legacy files without `pairingCodes` stay backward compatible as empty array.
+    if (Array.isArray(raw.pairingCodes)) {
+      for (const item of raw.pairingCodes) {
+        if (!item || typeof item !== "object") continue;
+        const salt = typeof item.salt === "string" ? item.salt.toLowerCase() : "";
+        const digestHex = typeof item.digest === "string" ? item.digest.toLowerCase() : "";
+        if (!PAIRING_SALT_HEX_RE.test(salt) || !PAIRING_DIGEST_HEX_RE.test(digestHex)) continue;
+        const expiresAt = typeof item.expiresAt === "number" && Number.isFinite(item.expiresAt) ? item.expiresAt : 0;
+        if (expiresAt <= 0) continue;
+        const maxAttempts =
+          Number.isInteger(item.maxAttempts) && item.maxAttempts >= 1
+            ? item.maxAttempts
+            : this.defaultMaxAttempts;
+        const attempts = Number.isInteger(item.attempts) && item.attempts >= 0 ? item.attempts : 0;
+        if (attempts >= maxAttempts) continue;
+        const createdAt =
+          typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : 0;
+        const channel = item.channel ? normalizeChannel(item.channel) : null;
+        this._pairingCodes.push({
+          id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : crypto.randomBytes(6).toString("hex"),
+          salt,
+          digest: Buffer.from(digestHex, "hex"),
+          createdAt,
+          expiresAt,
+          maxAttempts,
+          attempts,
+          channel: channel || null,
+        });
+      }
+    }
   }
 
   save() {
@@ -222,10 +283,25 @@ class ChannelAuthStore {
         sessionsObj[k] = v;
       }
     }
+    const ts = this.now();
+    this._pruneExpired(ts);
+    const pairingCodes = this._pairingCodes
+      .filter((rec) => rec.attempts < rec.maxAttempts && ts < rec.expiresAt)
+      .map((rec) => ({
+        id: rec.id,
+        salt: rec.salt,
+        digest: rec.digest.toString("hex"),
+        channel: rec.channel || null,
+        createdAt: rec.createdAt,
+        expiresAt: rec.expiresAt,
+        attempts: rec.attempts,
+        maxAttempts: rec.maxAttempts,
+      }));
     const payload = {
       version: 1,
       bindings: Array.from(this.bindings.values()),
       sessions: sessionsObj,
+      pairingCodes,
     };
     atomicWriteJson0600(this.filePath, payload);
   }
@@ -234,7 +310,7 @@ class ChannelAuthStore {
     const expired = [];
     const active = [];
     for (const rec of this._pairingCodes) {
-      if (ts >= rec.expiresAt) {
+      if (ts >= rec.expiresAt || rec.attempts >= rec.maxAttempts) {
         expired.push(rec);
       } else {
         active.push(rec);
@@ -267,9 +343,11 @@ class ChannelAuthStore {
   }
 
   /**
-   * Issue a new single-use pairing code stored only as a SHA-256 digest in memory.
+   * Issue a new single-use pairing code persisted only as a salted HMAC-SHA256 digest
+   * in `channels-bindings.json` (never plaintext).
    */
   generatePairingCode(options = {}) {
+    this._reloadFromDisk();
     const ts = this.now();
     this._pruneExpired(ts);
     const ttlMs = typeof options.ttlMs === "number" && options.ttlMs > 0 ? options.ttlMs : this.defaultTtlMs;
@@ -279,15 +357,19 @@ class ChannelAuthStore {
         : this.defaultMaxAttempts;
     const channel = options.channel ? normalizeChannel(options.channel) : null;
     const code = generatePairingCode(options.length || DEFAULT_PAIRING_LENGTH);
+    const salt = crypto.randomBytes(16).toString("hex");
     const record = {
       id: crypto.randomBytes(6).toString("hex"),
-      digest: sha256Buffer(normalizePairingCode(code)),
+      salt,
+      digest: hashPairingCode(normalizePairingCode(code), salt),
+      createdAt: ts,
       expiresAt: ts + ttlMs,
       maxAttempts,
       attempts: 0,
       channel: channel || null,
     };
     this._pairingCodes.push(record);
+    this.save();
     return {
       code,
       expiresAt: record.expiresAt,
@@ -298,7 +380,8 @@ class ChannelAuthStore {
   }
 
   /**
-   * Verify a pairing code in constant time and bind `(channel, userId, chatId)` on success.
+   * Verify a pairing code in constant time and atomically consume it while binding
+   * `(channel, userId, chatId)` on success.
    */
   pair({ code, channel, userId, chatId }) {
     const ch = normalizeChannel(channel);
@@ -320,6 +403,7 @@ class ChannelAuthStore {
       return { ok: false, reason: "invalid_code" };
     }
 
+    this._reloadFromDisk();
     const expiredRecords = this._pruneExpired(ts);
 
     // Check active records without short-circuiting so timing does not leak which code matched.
@@ -327,7 +411,7 @@ class ChannelAuthStore {
     let channelMismatch = false;
     for (let i = 0; i < this._pairingCodes.length; i += 1) {
       const rec = this._pairingCodes[i];
-      const eq = safeEqualDigest(normalizedCode, rec.digest);
+      const eq = safeEqualPairingDigest(normalizedCode, rec.salt, rec.digest);
       if (eq) {
         if (rec.channel && rec.channel !== ch) {
           channelMismatch = true;
@@ -338,26 +422,30 @@ class ChannelAuthStore {
     }
 
     if (matchedIndex >= 0) {
-      const rec = this._pairingCodes[matchedIndex];
       this._pairingCodes.splice(matchedIndex, 1);
       this._userFailures.delete(uKey);
-      this.bind({ channel: ch, userId: uid, chatId: cid, pairedAt: ts });
-      return { ok: true, binding: { channel: ch, userId: uid, chatId: cid, pairedAt: ts } };
+      const entry = { channel: ch, userId: uid, chatId: cid, pairedAt: ts };
+      this.bindings.set(bindingKey(ch, uid, cid), entry);
+      // Persist consumed code removal + new binding in a single atomic write (no reload).
+      this.save();
+      return { ok: true, binding: entry };
     }
 
     let matchedExpired = false;
     for (const rec of expiredRecords) {
-      if (safeEqualDigest(normalizedCode, rec.digest)) {
+      if (safeEqualPairingDigest(normalizedCode, rec.salt, rec.digest)) {
         matchedExpired = true;
       }
     }
 
     // Penalize attempt counters on active candidate codes to prevent brute-force guessing.
     let exhausted = false;
+    let attemptsChanged = false;
     const remaining = [];
     for (const rec of this._pairingCodes) {
       if (!rec.channel || rec.channel === ch) {
         rec.attempts += 1;
+        attemptsChanged = true;
         if (rec.attempts >= rec.maxAttempts) {
           exhausted = true;
           continue;
@@ -366,6 +454,10 @@ class ChannelAuthStore {
       remaining.push(rec);
     }
     this._pairingCodes = remaining;
+
+    if (expiredRecords.length > 0 || attemptsChanged) {
+      this.save();
+    }
 
     this._recordUserFailure(uKey, ts);
 
@@ -388,6 +480,7 @@ class ChannelAuthStore {
     if (!ch || !uid || !cid) {
       throw new TypeError("bind requires non-empty channel, userId, and chatId");
     }
+    this._reloadFromDisk();
     const entry = { channel: ch, userId: uid, chatId: cid, pairedAt };
     this.bindings.set(bindingKey(ch, uid, cid), entry);
     this.save();
@@ -395,6 +488,7 @@ class ChannelAuthStore {
   }
 
   unbind({ channel, userId, chatId }) {
+    this._reloadFromDisk();
     const removed = this.bindings.delete(bindingKey(channel, userId, chatId));
     if (removed) this.save();
     return removed;
@@ -412,7 +506,10 @@ class ChannelAuthStore {
 
     if (uid && matchesAllowSet(this.allowedUsers, ch, uid)) return true;
     if (cid && matchesAllowSet(this.allowedChats, ch, cid)) return true;
-    if (uid && cid && this.bindings.has(bindingKey(ch, uid, cid))) return true;
+    if (uid && cid) {
+      this._reloadFromDisk();
+      if (this.bindings.has(bindingKey(ch, uid, cid))) return true;
+    }
     return false;
   }
 
@@ -420,6 +517,7 @@ class ChannelAuthStore {
     const ch = normalizeChannel(channel);
     const cid = normalizeId(chatId);
     if (!ch || !cid) return null;
+    this._reloadFromDisk();
     return this.sessions.get(chatKey(ch, cid)) || null;
   }
 
@@ -430,6 +528,7 @@ class ChannelAuthStore {
     if (!ch || !cid) {
       throw new TypeError("setActiveSession requires non-empty channel and chatId");
     }
+    this._reloadFromDisk();
     const key = chatKey(ch, cid);
     if (!sid) {
       this.sessions.delete(key);
@@ -440,15 +539,20 @@ class ChannelAuthStore {
   }
 
   listBindings() {
+    this._reloadFromDisk();
     return Array.from(this.bindings.values()).map((b) => ({ ...b }));
   }
 
   /**
    * Return a sanitized status summary suitable for admin/UI inspection.
-   * Never exposes pairing code plaintext or SHA-256 digests.
+   * Never exposes pairing code plaintext, salt, or digest.
    */
   getStatus() {
-    this._pruneExpired(this.now());
+    this._reloadFromDisk();
+    const expired = this._pruneExpired(this.now());
+    if (expired.length > 0 && this.filePath) {
+      this.save();
+    }
     const bindings = Array.from(this.bindings.values()).map((b) => {
       const sessionId = this.sessions.get(chatKey(b.channel, b.chatId));
       const entry = {
@@ -470,6 +574,7 @@ class ChannelAuthStore {
   }
 
   getSessionRoutes() {
+    this._reloadFromDisk();
     const routes = [];
     for (const [k, sessionId] of this.sessions.entries()) {
       const idx = k.indexOf(":");

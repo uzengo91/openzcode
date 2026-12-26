@@ -388,13 +388,6 @@ function createOpenZCodeServer(options = {}) {
     return channelAuthStore;
   }
 
-  function refreshChannelBindings(store) {
-    if (!store || !store.filePath) return;
-    store.bindings.clear();
-    store.sessions.clear();
-    store.load();
-  }
-
   function assertRemoteAllowed() {
     if (!allowRemote) {
       throw makeCodedError("Remote workspaces are disabled on this server", "REMOTE_DISABLED", {
@@ -833,7 +826,6 @@ function createOpenZCodeServer(options = {}) {
 
     if (normalizedMethod === CHANNELS_CONTROL_METHODS.CHANNELS_STATUS) {
       const store = getChannelAuthStore();
-      refreshChannelBindings(store);
       return store.getStatus();
     }
 
