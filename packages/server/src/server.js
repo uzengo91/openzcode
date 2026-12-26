@@ -444,6 +444,15 @@ function createOpenZCodeServer(options = {}) {
     return map;
   }
 
+  function getClientUpstreamTopicMap(client, wsKey, create = false) {
+    let map = client.upstreamTopicsByWorkspace.get(wsKey);
+    if (!map && create) {
+      map = new Map();
+      client.upstreamTopicsByWorkspace.set(wsKey, map);
+    }
+    return map;
+  }
+
   function getClientSubscribingSet(client, wsKey, create = false) {
     let set = client.subscribingByWorkspace.get(wsKey);
     if (!set && create) {
@@ -647,6 +656,7 @@ function createOpenZCodeServer(options = {}) {
     }
     for (const client of wsClients) {
       client.subscriptionsByWorkspace.delete(record.workspaceKey);
+      client.upstreamTopicsByWorkspace.delete(record.workspaceKey);
       client.subscribingByWorkspace.delete(record.workspaceKey);
       client.workspaceKeys.delete(record.workspaceKey);
     }
@@ -857,6 +867,7 @@ function createOpenZCodeServer(options = {}) {
       if (client) {
         client.workspaceKeys.add(record.workspaceKey);
         const topicMap = getClientTopicMap(client, record.workspaceKey, true);
+        const upstreamMap = getClientUpstreamTopicMap(client, record.workspaceKey, true);
         const subscribingSet = getClientSubscribingSet(client, record.workspaceKey, true);
         // Register before calling handle.subscribe so synchronous snapshot pushes are delivered.
         let subSet = topicMap.get(routingTopic);
@@ -865,6 +876,7 @@ function createOpenZCodeServer(options = {}) {
           subSet = new Set();
           topicMap.set(routingTopic, subSet);
         }
+        upstreamMap.set(routingTopic, upstreamTopic);
         subscribingSet.add(routingTopic);
         try {
           const result = await lease.handle.subscribe(subscribeParams);
@@ -875,7 +887,9 @@ function createOpenZCodeServer(options = {}) {
         } catch (err) {
           if (created && subSet.size === 0) {
             topicMap.delete(routingTopic);
+            upstreamMap.delete(routingTopic);
             if (topicMap.size === 0) client.subscriptionsByWorkspace.delete(record.workspaceKey);
+            if (upstreamMap.size === 0) client.upstreamTopicsByWorkspace.delete(record.workspaceKey);
           }
           throw err;
         } finally {
@@ -898,6 +912,7 @@ function createOpenZCodeServer(options = {}) {
             ? safeParams.subscriptionId.trim()
             : null;
         const topicMap = client.subscriptionsByWorkspace.get(record.workspaceKey);
+        const upstreamMap = client.upstreamTopicsByWorkspace.get(record.workspaceKey);
         const subSet = topicMap ? topicMap.get(routingTopic) : undefined;
         if (!subSet) {
           return { ok: true, removed: 0 };
@@ -906,6 +921,10 @@ function createOpenZCodeServer(options = {}) {
           subSet.delete(requestedSubId);
           if (subSet.size === 0) {
             topicMap.delete(routingTopic);
+            if (upstreamMap) {
+              upstreamMap.delete(routingTopic);
+              if (upstreamMap.size === 0) client.upstreamTopicsByWorkspace.delete(record.workspaceKey);
+            }
             if (topicMap.size === 0) client.subscriptionsByWorkspace.delete(record.workspaceKey);
           }
           return lease.handle.unsubscribe({ topic: upstreamTopic, subscriptionId: requestedSubId });
@@ -913,6 +932,10 @@ function createOpenZCodeServer(options = {}) {
         // Unsubscribe only this client's subscriptionIds so sibling clients remain subscribed.
         const ids = Array.from(subSet);
         topicMap.delete(routingTopic);
+        if (upstreamMap) {
+          upstreamMap.delete(routingTopic);
+          if (upstreamMap.size === 0) client.upstreamTopicsByWorkspace.delete(record.workspaceKey);
+        }
         if (topicMap.size === 0) client.subscriptionsByWorkspace.delete(record.workspaceKey);
         if (ids.length === 0) {
           const anyOtherSubscribed = Array.from(wsClients).some((c) => {
@@ -958,7 +981,9 @@ function createOpenZCodeServer(options = {}) {
   function cleanupWsClient(client) {
     if (!wsClients.delete(client)) return;
     const workspaceBuckets = Array.from(client.subscriptionsByWorkspace.entries());
+    const upstreamBuckets = new Map(client.upstreamTopicsByWorkspace);
     client.subscriptionsByWorkspace.clear();
+    client.upstreamTopicsByWorkspace.clear();
     client.subscribingByWorkspace.clear();
     client.workspaceKeys.clear();
     // Only unsubscribe this client's individual subscriptionIds across all attached workspaces;
@@ -968,7 +993,9 @@ function createOpenZCodeServer(options = {}) {
       if (!record || !record.lease || !record.lease.handle || !record.lease.handle.isReady) {
         continue;
       }
-      for (const [topic, subIds] of topicMap.entries()) {
+      const upstreamMap = upstreamBuckets.get(wsKey);
+      for (const [routingTopic, subIds] of topicMap.entries()) {
+        const topic = (upstreamMap && upstreamMap.get(routingTopic)) || routingTopic;
         for (const subId of subIds) {
           Promise.resolve(record.lease.handle.unsubscribe({ topic, subscriptionId: subId })).catch(() => {});
         }
@@ -1145,6 +1172,7 @@ function createOpenZCodeServer(options = {}) {
       workspaceKey: initialRecord.workspaceKey,
       workspaceKeys: new Set([initialRecord.workspaceKey]),
       subscriptionsByWorkspace: new Map(), // wsKey -> Map<topic, Set<subscriptionId>>
+      upstreamTopicsByWorkspace: new Map(), // wsKey -> Map<routingTopic, upstreamTopic>
       subscribingByWorkspace: new Map(), // wsKey -> Set<topic>
     };
     wsClients.add(client);

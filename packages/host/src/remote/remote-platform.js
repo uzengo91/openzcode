@@ -3,7 +3,7 @@
 const { execFile } = require("node:child_process");
 const path = require("node:path");
 const { promisify } = require("node:util");
-const { PLATFORM_METHODS } = require("../shared-ref");
+const { LOCAL_PLATFORM_METHODS, PLATFORM_METHODS } = require("../shared-ref");
 const {
   DEFAULT_EXCLUDE_DIRS,
   DEFAULT_FS_LIST_DEPTH,
@@ -81,11 +81,11 @@ function buildFsListScript(excludeNames, includeHidden) {
     '[ -e "$p" ] || continue; ' +
     'if [ "$rroot" != "/" ]; then ' +
     'if command -v realpath >/dev/null 2>&1; then ' +
-    'if ! rp=$(realpath "$p" 2>/dev/null; s=$?; printf x; exit "$s"); then continue; fi; ' +
+    'if ! rp=$(realpath -- "$p" 2>/dev/null; s=$?; printf x; exit "$s"); then continue; fi; ' +
     'rp="${rp%x}"; rp="${rp%?}"; ' +
     'case "$rp" in "$rroot"|"$rroot"/*) ;; *) continue ;; esac; ' +
     'elif command -v readlink >/dev/null 2>&1; then ' +
-    'if ! rp=$(readlink -f "$p" 2>/dev/null; s=$?; printf x; exit "$s"); then continue; fi; ' +
+    'if ! rp=$(readlink -f -- "$p" 2>/dev/null; s=$?; printf x; exit "$s"); then continue; fi; ' +
     'rp="${rp%x}"; rp="${rp%?}"; ' +
     'case "$rp" in "$rroot"|"$rroot"/*) ;; *) continue ;; esac; ' +
     'fi; fi; ' +
@@ -628,7 +628,7 @@ function createRemotePlatformService({
         return getTerminalManager().resize(params);
       case PLATFORM_METHODS.TERMINAL_KILL:
         return getTerminalManager().kill(params);
-      case "terminal/list":
+      case LOCAL_PLATFORM_METHODS.TERMINAL_LIST:
         return {
           terminals: getTerminalManager().list(),
         };

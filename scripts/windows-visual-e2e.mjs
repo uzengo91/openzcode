@@ -377,12 +377,7 @@ async function testWebAde() {
     await saveShot(page, "04-web-terminal-win.png", "Web ADE live Windows terminal output");
 
     // Settings modal (+ Wave 2 checks: Remote Workspaces, Bot Channels, Update Check)
-    const remoteBeforeModal = await page
-      .locator('[data-testid*="remote-workspace" i], [data-testid*="remote" i]')
-      .or(page.getByRole("button", { name: /remote\s*workspaces?|远程工作区/i }))
-      .or(page.getByRole("tab", { name: /remote\s*workspaces?|远程工作区/i }))
-      .or(page.locator("h2, h3, h4, section", { hasText: /remote\s*workspaces?|远程工作区/i }))
-      .count();
+    const remoteBeforeModal = await page.locator('[data-testid="remote-workspaces-btn"]').count();
 
     const settingsBtn = page.locator('button[title="设置"], .sidebar button:has-text("设置")').first();
     if (await settingsBtn.count()) {
@@ -395,48 +390,37 @@ async function testWebAde() {
     await saveShot(page, "05-web-settings-modal.png", "Web ADE Settings modal (Providers, 4 modes, MCP, Skills, Sandbox)");
 
     if (modalVisible) {
-      const remoteInModal = await modalRoot
-        .locator('[data-testid*="remote-workspace" i], [data-testid*="remote" i]')
-        .or(modalRoot.getByRole("button", { name: /remote\s*workspaces?|远程工作区/i }))
-        .or(modalRoot.locator("h2, h3, h4, section", { hasText: /remote\s*workspaces?|远程工作区/i }))
-        .count();
-      const hasRemote = remoteBeforeModal + remoteInModal > 0;
+      const remoteInModal = await modalRoot.locator('[data-testid="settings-remote-section"]').count();
+      const hasRemote = remoteBeforeModal > 0 && remoteInModal > 0;
       recordCheck(
         "Web ADE Remote Workspaces entry visible",
         hasRemote,
-        hasRemote ? `matches=${remoteBeforeModal + remoteInModal}` : "not found"
+        `sidebar=${remoteBeforeModal}, settings=${remoteInModal}`
       );
 
-      const channelsSection = modalRoot
-        .locator('[data-testid*="channel" i]')
-        .or(modalRoot.locator("h2, h3, h4, section, label", { hasText: /bot\s*channels?|机器人频道|bot\s*频道/i }))
-        .or(modalRoot.getByRole("button", { name: /generate.*pair|pair|生成.*配对|配对码/i }))
-        .first();
+      const channelsSection = modalRoot.locator('[data-testid="settings-channels-section"]').first();
       const hasChannels = (await channelsSection.count()) > 0;
-      if (hasChannels) {
-        await channelsSection.scrollIntoViewIfNeeded().catch(() => {});
-        await page.waitForTimeout(200);
-      }
       recordCheck(
         "Web ADE Settings Bot Channels section visible",
         hasChannels,
         hasChannels ? "visible" : "not found"
       );
 
-      const updateBtn = modalRoot
-        .locator('[data-testid*="check-update" i], [data-testid*="update" i]')
-        .or(modalRoot.getByRole("button", { name: /check\s*(for\s*)?updates?|检查更新/i }))
-        .first();
+      const updateBtn = modalRoot.locator('[data-testid="check-update-btn"]').first();
       const hasUpdateBtn = (await updateBtn.count()) > 0;
-      if (hasUpdateBtn) {
-        await updateBtn.scrollIntoViewIfNeeded().catch(() => {});
-        await page.waitForTimeout(200);
-      }
       recordCheck(
         "Web ADE Settings Check Update button visible",
         hasUpdateBtn,
         hasUpdateBtn ? "visible" : "not found"
       );
+
+      if (hasChannels) {
+        await channelsSection.evaluate((el) => el.scrollIntoView({ block: "start" })).catch(() => {});
+        await page.waitForTimeout(200);
+      } else if (hasUpdateBtn) {
+        await updateBtn.scrollIntoViewIfNeeded().catch(() => {});
+        await page.waitForTimeout(200);
+      }
 
       await saveShot(
         page,

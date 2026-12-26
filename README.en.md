@@ -13,18 +13,23 @@ English | [简体中文](README.md)
 > ② session-continuity double-write (structured SQLite + raw rollout JSONL, replayable and auditable);
 > ③ dual-track permissions (engine-side permission management + approval events surfaced to the App).
 >
-> **Direction A (2026-12-22)**: retired the vendored Rust kernel and sidecar glue in favor of a **unified TS/Node single kernel with three-layer isolation** (`packages/shared` → `packages/cli` → `packages/host` → `packages/app` / future `packages/server` + `packages/ui`). See [docs/architecture.md](docs/architecture.md).
+> **Direction A (2026-12-22)**: retired the vendored Rust kernel and sidecar glue in favor of a **unified TS/Node single kernel with layered isolation** (`packages/shared` → `packages/cli` → `packages/host` → `packages/server` / `packages/channels` / `packages/ui` / `packages/app`, all aligned at `0.6.0` under a single root npm workspace). See [docs/architecture.md](docs/architecture.md).
 
 ## Quick Start
 
 ```bash
 git clone https://github.com/uzengo91/openzcode.git
 cd openzcode
-npm install                 # deps (electron + esbuild)
+npm install                 # single root workspace install (includes packages/ui)
 npm run build:cli           # bundle the single-file CLI: packages/cli/dist/openzcode.cjs
 npm start                   # launch the desktop App
 
-# Configure a model provider (via CLI, or in the App's ⚙ settings)
+# Build and start the Web ADE workbench
+npm run build:ui
+./bin/openzcode --web --workspace .   # or npm run dev:web
+./bin/openzcode --channels --help     # Bot remote channels bridge
+
+# Configure a model provider (via CLI, or in the App/Web ⚙ settings)
 node packages/cli/dist/openzcode.cjs provider add \
   --name my-llm --base-url https://your.host/v1 \
   --api-key <KEY> --model <MODEL> --protocol openai --set-default
@@ -35,39 +40,47 @@ Or grab `openzcode-v*-bundle.zip` from [Releases](https://github.com/uzengo91/op
 
 ```bash
 unzip openzcode-v*-bundle.zip && cd openzcode
-./bin/openzcode --version          # CLI (node, or electron-as-node)
+./bin/openzcode --version          # CLI (OpenZCode 0.6.0, node or electron-as-node)
+./bin/openzcode --web --workspace . # standalone Web ADE server (includes server/ + ui/dist/)
+./bin/openzcode --channels --help  # Bot remote channels bridge (includes channels/)
 cd app && npm install && npx electron .   # desktop App
 ```
 
-## Three Forms, One Bundle
+## Run Forms (same kernel · unified `0.6.0`)
 
 | Form | Command | Notes |
 |---|---|---|
-| Interactive TUI | `openzcode` | readline terminal session, `/help` for commands |
+| Interactive TUI | `openzcode` | readline terminal session, `/help` for commands (incl. `/goal`) |
 | One-shot | `openzcode -p "task" --yolo [-C dir]` | non-interactive, prints the result |
-| App-Server | `openzcode app-server --stdio` | JSON-RPC 2.0 over stdio, driven by the App |
-| Desktop App | `npm start` | GUI frontend, one engine process per workspace |
+| App-Server | `openzcode app-server --stdio` | JSON-RPC 2.0 over stdio, driven by the App / Server |
+| Web / Remote ADE | `openzcode --web [--workspace dir] [--port N] [--host H] [--open\|--no-open] [--allowed-workspaces dirs\|*] [--allow-remote]` | `@openzcode/server` HTTP + WebSocket gateway + `@openzcode/ui` workbench |
+| Bot Channels | `openzcode --channels [options]` | `@openzcode/channels` WebSocket bridge (Telegram / Feishu / WeChat) |
+| Desktop App | `npm start` | Electron thin shell (legacy UI retired; loads `packages/ui/dist/index.html`) |
 
 ## Process Topology (isomorphic to ZCode)
 
 ```
-user ── GUI ── Electron main (openzcode-app)
-                └── spawn: Electron binary + ELECTRON_RUN_AS_NODE=1
-                      └── openzcode.cjs app-server --stdio  (process title: openzcode-app-server)
-                            ├── agent loop (system prompt + tools + streaming)
-                            ├── model API (OpenAI / Anthropic compatible, HTTPS SSE)
-                            └── storage: SQLite (node:sqlite, WAL) + rollout/*.jsonl
+user ── GUI / Web ── Electron main (openzcode-app) or @openzcode/server (openzcode --web)
+                       └── @openzcode/host (WorkspaceProcessPool + TerminalManager + IPlatformService)
+                             └── openzcode.cjs app-server --stdio  (process title: openzcode-app-server)
+                                   ├── agent loop + GoalRunner + FileCheckpoint + sandbox.js
+                                   ├── model API (OpenAI / Anthropic compatible, HTTPS SSE)
+                                   └── storage: SQLite (node:sqlite, WAL) + rollout/*.jsonl
 ```
 
-## Features (MVP+)
+## Features (`0.6.0` / Phase 2–4)
 
-- **Agent loop**: system-prompt injection (auto-loads AGENTS.md/CLAUDE.md) → streaming request → tool calls → results fed back → multi-turn iteration (configurable cap)
+- **Agent loop & cross-session isolation**: system-prompt injection (auto-loads AGENTS.md/CLAUDE.md) → streaming request → tool calls → results fed back → multi-turn iteration; pending interactions are strictly isolated per session, and workspace state streams over conflated `sessions-index:<wsKey>` and `workspace-config:<wsKey>` topics
+- **GoalRunner, FileCheckpoint & native sandbox**: `/goal` autonomous loops, local content-addressed snapshots/rewind (`checkpoint/list`, `checkpoint/rewound`), and OS-native command sandboxing (`bwrap` / `sandbox-exec` / `restricted` fallback via `sandbox/status`)
+- **Built-in & remote terminals + workspaces**: `TerminalManager` (`node-pty` optional, `child_process.spawn` fallback) and `packages/host/src/remote/` SSH/WSL/Docker adapters (argv-only, `quotePosixArg`, `fs/list -print0` with `realpath`/`readlink --`, piped remote terminals, `workspaceIdentity` isolation)
+- **Web gateway & unified React ADE UI**: zero-dep `@openzcode/server` (`--open`/`--no-open`, default-restricted `--allowed-workspaces`, default-off `--allow-remote`, cross-workspace & conflated topic isolation) + `@openzcode/ui` in the single root npm workspace and `package-lock.json`
+- **Bot Channels (`@openzcode/channels`)**: zero-dep Telegram / Feishu / WeChat Webhook adapter via `openzcode --channels` connecting over `web-remote-replayable` WebSocket, pairing codes (SHA-256 + TTL + rate limit + `timingSafeEqual`), atomic `0600` bindings persistence
 - **10 built-in tools**: `bash`, `read_file`, `write_file`, `edit_file` (str_replace semantics), `list_dir`, `glob`, `grep` (ripgrep preferred), `todo_write`, `web_fetch`, `skill`
-- **Permission model**: in `ask` mode, dangerous ops (bash/write/edit) emit a `permission_request` event → GUI approval card (allow / always-for-this-session / deny) or TUI y/n/a; `yolo` allows everything; non-interactive runs without `--yolo` deny dangerous ops
+- **Permission model**: in `ask` mode, dangerous ops (bash/write/edit) emit a `permission_request` event → GUI approval card (allow / always-for-this-session / deny) or TUI y/n/a; `full` (legacy `yolo`) allows everything; non-interactive runs without `--yolo` deny dangerous ops
 - **Storage double-write**: `~/.openzcode/db.sqlite` (session/message/todo/model_usage/tool_usage/permission, WAL) + `rollout/<sessId>.jsonl`; automatic JSON fallback where `node:sqlite` is unavailable
 - **Model access**: provider registry (openai/anthropic protocols, multiple providers, default switching, connection test, keys stored 0600 and masked in echo)
-- **Desktop App**: session sidebar (persisted & restored), streaming rendering, tool cards, approval cards, token usage, todo panel, settings panel (providers/MCP/skills), workspace switching (engine restarts along), engine crash auto-restart
-- **CLI TUI**: streaming output, tool lines, permission prompts, slash commands (/new /sessions /resume /provider /skills /mcp /plugins /commands /reload /quit)
+- **Desktop App**: session sidebar (persisted & restored), streaming rendering, tool cards, approval cards, token usage, todo panel, settings panel (providers/MCP/skills/channels/update check), workspace switching (keep-warm pool), engine crash auto-restart
+- **CLI TUI**: streaming output, tool lines, permission prompts, slash commands (/new /sessions /resume /provider /skills /mcp /plugins /commands /goal /reload /quit)
 
 ## MCP Servers (stdio + Streamable HTTP)
 
@@ -187,8 +200,8 @@ event notification `session/event` (`turn_started` / `text_delta` / `message` / 
 
 ## CI / Release
 
-- **CI** (`.github/workflows/ci.yml`): push/PR → install (skips the Electron binary) → build bundle → LLM-free smoke test → (optional, when the `OPENZCODE_TEST_API_KEY` secret is configured) real-LLM E2E → upload artifact.
-- **Release** (`.github/workflows/release.yml`): pushing a `v*` tag → install (skips the Electron binary) → build Node single-kernel bundle → LLM-free smoke test → package `openzcode-v*-bundle.zip` and marketplace plugin zips → automatically create a GitHub Release with the artifacts (no Rust kernel build or staging).
+- **CI** (`.github/workflows/ci.yml`, GitHub Actions v7/v8): push/PR → root workspace install (skips Electron binary) → build bundle → LLM-free smoke test + `test:unit` / `app` / `ui` tests (`ui` job runs root `npm ci` cached on root `package-lock.json`) → (optional, when `OPENZCODE_TEST_API_KEY` is configured) real-LLM E2E → upload artifacts (`checkout@v7`, `setup-node@v7`, `upload-artifact@v7`).
+- **Release** (`.github/workflows/release.yml`): pushing a `v*` tag → root `npm ci` (skips Electron binary) → build `packages/ui/dist` and verify `index.html` → build Node single-kernel bundle → desktop dry-run → LLM-free smoke test → package `openzcode-v*-bundle.zip` (with `openzcode.cjs`, `shared/`, `host/`, `server/`, `channels/`, `ui/dist/`, `bin/`, excluding `app/renderer/`, `test/`, `node_modules/`) and marketplace plugin zips → optional signed desktop installers (when `vars.ENABLE_DESKTOP_SIGNING == 'true'`, using real Electron binary and aggregated via `download-artifact@v8`) → create GitHub Release with artifacts.
 
 ## Gap vs. full ZCode (intentional cuts)
 

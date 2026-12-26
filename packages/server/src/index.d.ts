@@ -6,6 +6,14 @@ export const DEFAULT_MAX_HTTP_BODY_BYTES: number;
 export const DEFAULT_MAX_PAYLOAD_BYTES: number;
 export const DEFAULT_CLI_PORT: number;
 export const WS_GUID: string;
+export const OPCODES: Readonly<{
+  CONTINUATION: 0x0;
+  TEXT: 0x1;
+  BINARY: 0x2;
+  CLOSE: 0x8;
+  PING: 0x9;
+  PONG: 0xa;
+}>;
 
 export interface AuthConfig {
   authRequired: boolean;

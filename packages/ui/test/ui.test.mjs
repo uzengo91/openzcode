@@ -17,7 +17,12 @@ let uiMod;
 
 before(async () => {
   // Bundle real TypeScript sources with esbuild (provided by Vite) so tests run directly against src/**.
-  const esbuild = require(path.join(pkgRoot, "node_modules/esbuild"));
+  let esbuild;
+  try {
+    esbuild = require("esbuild");
+  } catch {
+    esbuild = createRequire(require.resolve("vite"))("esbuild");
+  }
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openzcode-ui-test-"));
   const entryPath = path.join(tmpDir, "entry.ts");
   const outPath = path.join(tmpDir, "bundle.mjs");

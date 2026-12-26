@@ -20,13 +20,12 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
 
       - name: Build UI workbench (packages/ui/dist)
         run: |
-          npm --prefix packages/ui ci --no-audit --no-fund
           npm run build:ui
           test -f packages/ui/dist/index.html
 
@@ -104,7 +103,7 @@ jobs:
           cache: npm
 
       - name: Install root dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Install electron-builder
         run: npm install --no-save --no-audit --no-fund electron-builder --workspace packages/app
@@ -112,7 +111,6 @@ jobs:
       - name: Build UI workbench (packages/ui/dist)
         shell: bash
         run: |
-          npm --prefix packages/ui ci --no-audit --no-fund
           npm run build:ui
           test -f packages/ui/dist/index.html
 

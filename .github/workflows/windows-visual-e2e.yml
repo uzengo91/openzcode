@@ -16,12 +16,10 @@ jobs:
           cache: npm
 
       - name: Install dependencies (with real Windows Electron binary)
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Build UI workbench (packages/ui/dist)
-        run: |
-          npm --prefix packages/ui ci --no-audit --no-fund
-          npm run build:ui
+        run: npm run build:ui
 
       - name: Build CLI bundle
         run: node scripts/build-cli.mjs

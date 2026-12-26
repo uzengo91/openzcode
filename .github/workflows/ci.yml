@@ -77,7 +77,12 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: packages/ui/package-lock.json
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
 
       - name: UI typecheck, build & test
-        run: npm --prefix packages/ui ci --no-audit --no-fund && npm run typecheck:ui && npm run build:ui && npm run test:ui
+        run: npm run typecheck:ui && npm run build:ui && npm run test:ui

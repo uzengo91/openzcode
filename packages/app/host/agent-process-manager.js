@@ -38,6 +38,8 @@ const {
   normalizeMode,
   normalizeEffort,
   isLocalPlatformMethod,
+  isRemoteControlMethod,
+  isChannelsControlMethod,
 } = loadShared();
 
 const FORWARDED_NOTIFICATIONS = Object.freeze([
@@ -288,6 +290,13 @@ class AgentProcessManager {
 
     if (APP_CONTROL_METHOD_SET.has(method)) {
       const err = new Error(`App control method "${method}" must be handled by the Electron main process`);
+      err.code = "METHOD_NOT_FOUND";
+      err.rpcCode = -32601;
+      return Promise.reject(err);
+    }
+
+    if (isRemoteControlMethod(method) || isChannelsControlMethod(method)) {
+      const err = new Error(`Server control method "${method}" is not supported in the desktop host`);
       err.code = "METHOD_NOT_FOUND";
       err.rpcCode = -32601;
       return Promise.reject(err);

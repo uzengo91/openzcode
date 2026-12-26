@@ -1,6 +1,6 @@
 {
   "name": "openzcode",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "description": "OpenZCode — single-binary dual-form coding agent (CLI + Electron App), MVP inspired by ZCode architecture",
   "workspaces": [
@@ -9,12 +9,13 @@
     "packages/server",
     "packages/channels",
     "packages/cli",
-    "packages/app"
+    "packages/app",
+    "packages/ui"
   ],
   "scripts": {
     "build:cli": "node scripts/build-cli.mjs",
-    "build:ui": "npm --prefix packages/ui run build",
-    "typecheck:ui": "npm --prefix packages/ui run typecheck",
+    "build:ui": "npm run build --workspace packages/ui",
+    "typecheck:ui": "npm run typecheck --workspace packages/ui",
     "dev:web": "node packages/server/src/cli.js",
     "start": "npm run build:cli && npm run start --workspace packages/app",
     "test:shared": "node --test packages/shared/test/shared.test.mjs",
@@ -24,7 +25,7 @@
     "test:channels": "node --test packages/channels/test/channels.test.mjs",
     "test:cli": "node --test packages/cli/test/runtime.test.mjs",
     "test:phase2": "node --test packages/cli/test/phase2.test.mjs",
-    "test:ui": "npm --prefix packages/ui test",
+    "test:ui": "npm test --workspace packages/ui",
     "test:unit": "node --test packages/shared/test/shared.test.mjs packages/host/test/host.test.mjs packages/host/test/remote.test.mjs packages/cli/test/runtime.test.mjs packages/cli/test/phase2.test.mjs packages/server/test/server.test.mjs packages/channels/test/channels.test.mjs",
     "test:e2e": "node scripts/test-e2e.mjs",
     "test:ci": "node scripts/test-ci.mjs",

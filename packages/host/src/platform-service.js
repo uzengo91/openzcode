@@ -4,7 +4,7 @@ const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const { promisify } = require("node:util");
-const { PLATFORM_METHODS } = require("./shared-ref");
+const { LOCAL_PLATFORM_METHODS, PLATFORM_METHODS } = require("./shared-ref");
 
 const execFileAsync = promisify(execFile);
 
@@ -641,7 +641,7 @@ function createPlatformService({
         });
       }
 
-      case "terminal/list": {
+      case LOCAL_PLATFORM_METHODS.TERMINAL_LIST: {
         const tm = getTerminalManager(method);
         return {
           terminals: tm.list(resolveTerminalScope(params)),

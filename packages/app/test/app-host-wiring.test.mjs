@@ -401,28 +401,18 @@ describe("packages/app thin shell host wiring", () => {
       "remote/disconnect",
       "channels/status",
       "channels/pair",
+      "app/checkUpdate",
     ]) {
-      const res = await manager.rpcCall(method, {});
-      assert.equal(res.routedToEngine, method);
+      await assert.rejects(
+        () => manager.rpcCall(method, {}),
+        (err) => err && err.code === "METHOD_NOT_FOUND" && err.rpcCode === -32601
+      );
     }
-
-    await assert.rejects(
-      () => manager.rpcCall("app/checkUpdate", {}),
-      (err) => err && err.code === "METHOD_NOT_FOUND" && err.rpcCode === -32601
-    );
 
     assert.equal(platformCalls, 0, "non-local methods must not hit local platformService");
     assert.deepEqual(
       engineCalls.map((c) => c.method),
-      [
-        "checkpoint/list",
-        "sandbox/status",
-        "remote/list",
-        "remote/connect",
-        "remote/disconnect",
-        "channels/status",
-        "channels/pair",
-      ]
+      ["checkpoint/list", "sandbox/status"]
     );
 
     await manager.rpcCall("terminal/list", {});
