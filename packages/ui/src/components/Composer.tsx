@@ -372,8 +372,8 @@ export const Composer: React.FC<ComposerProps> = ({ client }) => {
             value={draft}
             placeholder={
               isRunning
-                ? "运行中，输入消息将加入排队…（@ 引用文件 · / 命令 · Enter 排队）"
-                : "描述任务…（@ 引用文件 · / 命令 · Enter 发送，Shift+Enter 换行）"
+                ? "运行中，输入消息将加入排队…（@ 文件 · / 命令）"
+                : "描述任务…（@ 引用文件 · / 命令 · Enter 发送）"
             }
             onChange={(e) => {
               setDraft(e.target.value);

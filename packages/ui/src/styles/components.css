@@ -901,9 +901,14 @@
   font-size: var(--text-ui-base);
   line-height: 1.5;
   max-height: 180px;
-  min-height: 40px;
+  min-height: 46px;
   padding: 2px 4px;
   color: var(--color-foreground);
+}
+@media (max-width: 1120px) {
+  .composer-area {
+    padding: 6px 14px 12px;
+  }
 }
 .composer-textarea::placeholder {
   color: var(--color-foreground-subtlest);
@@ -1481,7 +1486,7 @@
 /* Phase 4 controls: Remote Workspaces, Bot Channels, App Update */
 .sidebar-remote-btn {
   width: 100%;
-  justify-content: center;
+  justify-content: flex-start;
 }
 .inline-banner {
   display: flex;
