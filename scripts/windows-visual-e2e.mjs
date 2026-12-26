@@ -2,13 +2,13 @@
 // Windows Visual E2E Verification Script (runs on GitHub Actions windows-latest).
 //
 // Tests BOTH installed forms of OpenZCode on a real Windows machine:
-//   1) Installed Web ADE (`openzcode.cmd --web`) opened in real Chromium (1440x900)
+//   1) Installed Web ADE (`openzcode.cmd --web --no-open`) opened in real Chromium (1440x900)
 //      with step-by-step screenshots across Files, Git Diff, live Windows Terminal,
-//      Settings modal, Task session creation, mode/effort switching, and Light theme.
+//      Settings modal (including Bot Channels & Update Check), Remote Workspaces,
+//      Task session creation, mode/effort switching, and Light theme.
 //   2) Real Windows Electron Desktop window (`electron.exe packages/app`), verifying
 //      Electron IPC (`app/state`, `fs/list`, `git/status`, `sandbox/status`,
-//      `app/checkUpdate`), ADE UI rendering, legacy UI fallback (`OPENZCODE_LEGACY_UI=1`),
-//      and a best-effort OS-level desktop screenshot.
+//      `app/checkUpdate`), ADE UI rendering, and a best-effort OS-level desktop screenshot.
 //
 // Produces PNG screenshots + `visual-report.json` + `visual-summary.md` under OUT_DIR.
 
@@ -207,8 +207,8 @@ function startInstalledWebServer() {
     const useCmd = process.platform === "win32" && fs.existsSync(binCmd);
     const cmd = useCmd ? binCmd : process.execPath;
     const args = useCmd
-      ? ["--web", "--workspace", DEMO_REPO, "--host", "127.0.0.1", "--port", "0"]
-      : [serverCli, "--workspace", DEMO_REPO, "--host", "127.0.0.1", "--port", "0"];
+      ? ["--web", "--no-open", "--workspace", DEMO_REPO, "--host", "127.0.0.1", "--port", "0"]
+      : [serverCli, "--no-open", "--workspace", DEMO_REPO, "--host", "127.0.0.1", "--port", "0"];
 
     const proc = spawn(cmd, args, {
       cwd: INSTALLED_DIR,
@@ -376,15 +376,75 @@ async function testWebAde() {
     }
     await saveShot(page, "04-web-terminal-win.png", "Web ADE live Windows terminal output");
 
-    // Settings modal
+    // Settings modal (+ Wave 2 checks: Remote Workspaces, Bot Channels, Update Check)
+    const remoteBeforeModal = await page
+      .locator('[data-testid*="remote-workspace" i], [data-testid*="remote" i]')
+      .or(page.getByRole("button", { name: /remote\s*workspaces?|远程工作区/i }))
+      .or(page.getByRole("tab", { name: /remote\s*workspaces?|远程工作区/i }))
+      .or(page.locator("h2, h3, h4, section", { hasText: /remote\s*workspaces?|远程工作区/i }))
+      .count();
+
     const settingsBtn = page.locator('button[title="设置"], .sidebar button:has-text("设置")').first();
     if (await settingsBtn.count()) {
       await settingsBtn.click();
       await page.waitForTimeout(900);
     }
-    const modalVisible = (await page.locator(".modal-backdrop, .modal-dialog, .modal, .modal-card").count()) > 0;
+    const modalRoot = page.locator(".modal-backdrop, .modal-dialog, .modal, .modal-card").first();
+    const modalVisible = (await modalRoot.count()) > 0;
     recordCheck("Web ADE Settings modal opens", modalVisible, modalVisible ? "visible" : "not found");
     await saveShot(page, "05-web-settings-modal.png", "Web ADE Settings modal (Providers, 4 modes, MCP, Skills, Sandbox)");
+
+    if (modalVisible) {
+      const remoteInModal = await modalRoot
+        .locator('[data-testid*="remote-workspace" i], [data-testid*="remote" i]')
+        .or(modalRoot.getByRole("button", { name: /remote\s*workspaces?|远程工作区/i }))
+        .or(modalRoot.locator("h2, h3, h4, section", { hasText: /remote\s*workspaces?|远程工作区/i }))
+        .count();
+      const hasRemote = remoteBeforeModal + remoteInModal > 0;
+      recordCheck(
+        "Web ADE Remote Workspaces entry visible",
+        hasRemote,
+        hasRemote ? `matches=${remoteBeforeModal + remoteInModal}` : "not found"
+      );
+
+      const channelsSection = modalRoot
+        .locator('[data-testid*="channel" i]')
+        .or(modalRoot.locator("h2, h3, h4, section, label", { hasText: /bot\s*channels?|机器人频道|bot\s*频道/i }))
+        .or(modalRoot.getByRole("button", { name: /generate.*pair|pair|生成.*配对|配对码/i }))
+        .first();
+      const hasChannels = (await channelsSection.count()) > 0;
+      if (hasChannels) {
+        await channelsSection.scrollIntoViewIfNeeded().catch(() => {});
+        await page.waitForTimeout(200);
+      }
+      recordCheck(
+        "Web ADE Settings Bot Channels section visible",
+        hasChannels,
+        hasChannels ? "visible" : "not found"
+      );
+
+      const updateBtn = modalRoot
+        .locator('[data-testid*="check-update" i], [data-testid*="update" i]')
+        .or(modalRoot.getByRole("button", { name: /check\s*(for\s*)?updates?|检查更新/i }))
+        .first();
+      const hasUpdateBtn = (await updateBtn.count()) > 0;
+      if (hasUpdateBtn) {
+        await updateBtn.scrollIntoViewIfNeeded().catch(() => {});
+        await page.waitForTimeout(200);
+      }
+      recordCheck(
+        "Web ADE Settings Check Update button visible",
+        hasUpdateBtn,
+        hasUpdateBtn ? "visible" : "not found"
+      );
+
+      await saveShot(
+        page,
+        "05b-web-settings-channels-update.png",
+        "Web ADE Settings modal (Bot Channels & Update Check)"
+      );
+    }
+
     await page.keyboard.press("Escape");
     const closeBtn = page.locator(".modal-head button").last();
     if (await closeBtn.count()) await closeBtn.click().catch(() => {});
@@ -426,10 +486,10 @@ async function testWebAde() {
   }
 }
 
-async function testElectronDesktop({ legacy = false }) {
-  const label = legacy ? "Electron Legacy UI" : "Electron ADE UI";
-  const shotName = legacy ? "08-desktop-electron-legacy.png" : "07-desktop-electron-ade.png";
-  console.log(`\n=== Part 2${legacy ? "b" : "a"}: Real Windows ${label} ===`);
+async function testElectronDesktop() {
+  const label = "Electron ADE UI";
+  const shotName = "07-desktop-electron-ade.png";
+  console.log(`\n=== Part 2: Real Windows ${label} ===`);
 
   const appEntry = path.join(ROOT, "packages", "app");
   const electronArgs = [appEntry];
@@ -445,13 +505,12 @@ async function testElectronDesktop({ legacy = false }) {
         ...process.env,
         OPENZCODE_WORKSPACE: DEMO_REPO,
         OPENZCODE_CONFIG_DIR: CONFIG_DIR,
-        OPENZCODE_LEGACY_UI: legacy ? "1" : "0",
       },
       timeout: 30000,
     });
 
     const window = await electronApp.firstWindow({ timeout: 25000 });
-    attachPageDiagnostics(window, legacy ? "electron-legacy" : "electron-ade");
+    attachPageDiagnostics(window, "electron-ade");
     await window.waitForLoadState("domcontentloaded", { timeout: 20000 });
     await window.waitForTimeout(3500);
 
@@ -459,37 +518,31 @@ async function testElectronDesktop({ legacy = false }) {
     const hasBridge = await window.evaluate(() => typeof window.openzcode === "object" && typeof window.openzcode.invoke === "function");
     recordCheck(`${label} launched & preload bridge ready`, hasBridge, `title=${title}`);
 
-    if (!legacy) {
-      // Test real Electron IPC end-to-end
-      const ipcResults = await window.evaluate(async () => {
-        const out = {};
-        for (let i = 0; i < 20; i++) {
-          const st = await window.openzcode.invoke("app/state");
-          out.appState = st;
-          if (st && st.engineReady) break;
-          await new Promise((r) => setTimeout(r, 500));
-        }
-        try { out.fsListCount = (await window.openzcode.invoke("fs/list", { path: "." })).entries?.length ?? 0; } catch (e) { out.fsListErr = String(e); }
-        try { out.gitStatus = await window.openzcode.invoke("git/status"); } catch (e) { out.gitStatusErr = String(e); }
-        try { out.sandboxStatus = await window.openzcode.invoke("sandbox/status"); } catch (e) { out.sandboxErr = String(e); }
-        try { out.checkUpdate = await window.openzcode.invoke("app/checkUpdate"); } catch (e) { out.updateErr = String(e); }
-        return out;
-      });
-      report.electronIpc = ipcResults;
-      recordCheck("Electron IPC app/state engineReady", Boolean(ipcResults.appState?.engineReady), JSON.stringify(ipcResults.appState));
-      recordCheck("Electron IPC fs/list", (ipcResults.fsListCount || 0) >= 3, `entries=${ipcResults.fsListCount}`);
-      recordCheck("Electron IPC git/status", Boolean(ipcResults.gitStatus?.isRepo), `branch=${ipcResults.gitStatus?.branch}`);
-      recordCheck("Electron IPC sandbox/status", Boolean(ipcResults.sandboxStatus?.platform), JSON.stringify(ipcResults.sandboxStatus));
-      recordCheck("Electron IPC app/checkUpdate", typeof ipcResults.checkUpdate?.updateAvailable === "boolean", `latest=${ipcResults.checkUpdate?.latestVersion || ipcResults.checkUpdate?.error || "n/a"}`);
+    // Test real Electron IPC end-to-end
+    const ipcResults = await window.evaluate(async () => {
+      const out = {};
+      for (let i = 0; i < 20; i++) {
+        const st = await window.openzcode.invoke("app/state");
+        out.appState = st;
+        if (st && st.engineReady) break;
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      try { out.fsListCount = (await window.openzcode.invoke("fs/list", { path: "." })).entries?.length ?? 0; } catch (e) { out.fsListErr = String(e); }
+      try { out.gitStatus = await window.openzcode.invoke("git/status"); } catch (e) { out.gitStatusErr = String(e); }
+      try { out.sandboxStatus = await window.openzcode.invoke("sandbox/status"); } catch (e) { out.sandboxErr = String(e); }
+      try { out.checkUpdate = await window.openzcode.invoke("app/checkUpdate"); } catch (e) { out.updateErr = String(e); }
+      return out;
+    });
+    report.electronIpc = ipcResults;
+    recordCheck("Electron IPC app/state engineReady", Boolean(ipcResults.appState?.engineReady), JSON.stringify(ipcResults.appState));
+    recordCheck("Electron IPC fs/list", (ipcResults.fsListCount || 0) >= 3, `entries=${ipcResults.fsListCount}`);
+    recordCheck("Electron IPC git/status", Boolean(ipcResults.gitStatus?.isRepo), `branch=${ipcResults.gitStatus?.branch}`);
+    recordCheck("Electron IPC sandbox/status", Boolean(ipcResults.sandboxStatus?.platform), JSON.stringify(ipcResults.sandboxStatus));
+    recordCheck("Electron IPC app/checkUpdate", typeof ipcResults.checkUpdate?.updateAvailable === "boolean", `latest=${ipcResults.checkUpdate?.latestVersion || ipcResults.checkUpdate?.error || "n/a"}`);
 
-      await window.waitForTimeout(800);
-      await saveShot(window, shotName, "Real Windows Electron Desktop App (React 3-pane ADE)");
-      captureWindowsDesktop("09-windows-os-screen.png");
-    } else {
-      const legacyTitle = await window.locator("#session-title, .app-title").first().textContent().catch(() => "");
-      recordCheck("Electron legacy UI fallback rendered", Boolean(legacyTitle), `heading=${legacyTitle?.trim()}`);
-      await saveShot(window, shotName, "Real Windows Electron Desktop App (OPENZCODE_LEGACY_UI=1 fallback)");
-    }
+    await window.waitForTimeout(800);
+    await saveShot(window, shotName, "Real Windows Electron Desktop App (React 3-pane ADE)");
+    captureWindowsDesktop("09-windows-os-screen.png");
   } finally {
     if (electronApp) {
       await electronApp.close().catch(() => {});
@@ -552,14 +605,9 @@ async function main() {
     recordCheck("Web ADE visual flow", false, err.message);
   }
   try {
-    await testElectronDesktop({ legacy: false });
+    await testElectronDesktop();
   } catch (err) {
     recordCheck("Electron ADE desktop flow", false, err.message);
-  }
-  try {
-    await testElectronDesktop({ legacy: true });
-  } catch (err) {
-    recordCheck("Electron Legacy UI flow", false, err.message);
   }
 
   writeSummary();

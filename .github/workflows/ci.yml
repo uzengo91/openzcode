@@ -16,9 +16,9 @@ jobs:
     # ubuntu 是准入门禁; macos/windows runner 无桌面会话/权限差异, smoke 结果仅作参考
     continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -47,7 +47,7 @@ jobs:
 
       - name: Upload CI log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ci-log-${{ matrix.os }}
           path: ci-output.txt
@@ -61,7 +61,7 @@ jobs:
         run: node scripts/test-e2e.mjs
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: openzcode-${{ matrix.os }}
           path: packages/cli/dist/openzcode.cjs
@@ -71,9 +71,9 @@ jobs:
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm

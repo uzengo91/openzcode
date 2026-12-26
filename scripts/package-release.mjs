@@ -36,6 +36,21 @@ const cp = (src, dest) => {
   fs.copyFileSync(src, dest);
 };
 
+const SKIP_DIR_NAMES = new Set(["node_modules", "test", "__tests__"]);
+const shouldCopyEntry = (srcPath) => {
+  const base = path.basename(srcPath);
+  if (base === ".DS_Store") return false;
+  let stat;
+  try {
+    stat = fs.lstatSync(srcPath);
+  } catch {
+    return false;
+  }
+  if (stat.isDirectory() && SKIP_DIR_NAMES.has(base)) return false;
+  if (stat.isFile() && /\.test\.(?:[cm]?js|tsx?)$/.test(base)) return false;
+  return true;
+};
+
 const copyRuntimePkg = (pkgName) => {
   const pkgRoot = path.join(ROOT, "packages", pkgName);
   if (!fs.existsSync(pkgRoot)) return false;
@@ -43,7 +58,7 @@ const copyRuntimePkg = (pkgName) => {
   cp(path.join(pkgRoot, "package.json"), path.join(destRoot, "package.json"));
   const srcDir = path.join(pkgRoot, "src");
   if (fs.existsSync(srcDir)) {
-    fs.cpSync(srcDir, path.join(destRoot, "src"), { recursive: true });
+    fs.cpSync(srcDir, path.join(destRoot, "src"), { recursive: true, filter: shouldCopyEntry });
   }
   return true;
 };
@@ -65,14 +80,16 @@ copyRuntimePkg("channels");
 
 const uiDistSrc = path.join(ROOT, "packages/ui/dist");
 if (fs.existsSync(uiDistSrc) && fs.statSync(uiDistSrc).isDirectory()) {
-  fs.cpSync(uiDistSrc, path.join(stageDir, "ui", "dist"), { recursive: true });
+  fs.cpSync(uiDistSrc, path.join(stageDir, "ui", "dist"), { recursive: true, filter: shouldCopyEntry });
 }
 
-// Electron app source (renderer needs no build step)
+// Electron app source
 const appFiles = ["main.js", "preload.js", "package.json"];
 for (const f of appFiles) cp(path.join(ROOT, "packages/app", f), path.join(stageDir, "app", f));
-fs.cpSync(path.join(ROOT, "packages/app/host"), path.join(stageDir, "app", "host"), { recursive: true });
-fs.cpSync(path.join(ROOT, "packages/app/renderer"), path.join(stageDir, "app", "renderer"), { recursive: true });
+fs.cpSync(path.join(ROOT, "packages/app/host"), path.join(stageDir, "app", "host"), {
+  recursive: true,
+  filter: shouldCopyEntry,
+});
 
 // Compatibility bridge for app/host/jsonrpc.js (which requires "../shared-ref"):
 // copy jsonrpc.js from CLI src and forward app/shared-ref.js to ../shared.

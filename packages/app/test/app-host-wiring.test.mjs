@@ -363,4 +363,71 @@ describe("packages/app thin shell host wiring", () => {
 
     await manager.shutdown();
   });
+
+  it("never routes engine extensions, remote/*, channels/*, or app/checkUpdate to local platformService", async () => {
+    const manager = new AgentProcessManager({
+      poolOptions: { handleOptions: { onStderr: () => {} } },
+    });
+    managers.push(manager);
+
+    let platformCalls = 0;
+    const engineCalls = [];
+    manager.workspace = "/tmp/fake-ws";
+    manager.workspaceKey = "ws_fake";
+    manager.platformService = {
+      call: async () => {
+        platformCalls += 1;
+        return {};
+      },
+    };
+    manager._platformWorkspace = manager.workspace;
+    manager.currentLease = {
+      handle: {
+        isReady: true,
+        request: async (method, params) => {
+          engineCalls.push({ method, params });
+          return { routedToEngine: method };
+        },
+      },
+    };
+
+    for (const method of ["checkpoint/list", "sandbox/status"]) {
+      const res = await manager.rpcCall(method, {});
+      assert.equal(res.routedToEngine, method);
+    }
+    for (const method of [
+      "remote/list",
+      "remote/connect",
+      "remote/disconnect",
+      "channels/status",
+      "channels/pair",
+    ]) {
+      const res = await manager.rpcCall(method, {});
+      assert.equal(res.routedToEngine, method);
+    }
+
+    await assert.rejects(
+      () => manager.rpcCall("app/checkUpdate", {}),
+      (err) => err && err.code === "METHOD_NOT_FOUND" && err.rpcCode === -32601
+    );
+
+    assert.equal(platformCalls, 0, "non-local methods must not hit local platformService");
+    assert.deepEqual(
+      engineCalls.map((c) => c.method),
+      [
+        "checkpoint/list",
+        "sandbox/status",
+        "remote/list",
+        "remote/connect",
+        "remote/disconnect",
+        "channels/status",
+        "channels/pair",
+      ]
+    );
+
+    await manager.rpcCall("terminal/list", {});
+    assert.equal(platformCalls, 1, "local terminal/list must route to local platformService");
+
+    manager.currentLease = null;
+  });
 });

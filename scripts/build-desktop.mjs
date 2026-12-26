@@ -272,7 +272,9 @@ function stageDesktopResources(opts) {
       ...measurePath(uiDistDest),
     });
   } else {
-    console.error("[build-desktop] warning: packages/ui/dist not found; staging without ui/dist (renderer fallback active)");
+    console.error(
+      '[build-desktop] warning: packages/ui/dist not found; staging without ui/dist (run "npm run build:ui" before packaging a release)'
+    );
     entries.push({
       name: "ui/dist",
       present: false,

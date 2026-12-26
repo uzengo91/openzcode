@@ -12,9 +12,9 @@ jobs:
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -23,6 +23,12 @@ jobs:
         run: npm install --no-audit --no-fund
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+
+      - name: Build UI workbench (packages/ui/dist)
+        run: |
+          npm --prefix packages/ui ci --no-audit --no-fund
+          npm run build:ui
+          test -f packages/ui/dist/index.html
 
       - name: Build CLI bundle
         run: node scripts/build-cli.mjs
@@ -90,9 +96,9 @@ jobs:
             platform: linux
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -102,6 +108,13 @@ jobs:
 
       - name: Install electron-builder
         run: npm install --no-save --no-audit --no-fund electron-builder --workspace packages/app
+
+      - name: Build UI workbench (packages/ui/dist)
+        shell: bash
+        run: |
+          npm --prefix packages/ui ci --no-audit --no-fund
+          npm run build:ui
+          test -f packages/ui/dist/index.html
 
       - name: Build CLI bundle
         run: node scripts/build-cli.mjs
@@ -124,7 +137,7 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
 
       - name: Upload installer artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: desktop-installer-${{ matrix.platform }}
           if-no-files-found: warn
@@ -144,7 +157,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download installer artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: desktop-installer-*
           path: desktop-dist

@@ -27,6 +27,30 @@ function loadShared() {
 const { UNIFIED_PROTOCOL_VERSION, workspaceKey: computeWorkspaceKey } = loadShared();
 
 const DEFAULT_WORKSPACE = process.env.OPENZCODE_WORKSPACE || path.join(os.homedir(), ".openzcode", "workspace", "default");
+const MISSING_UI_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'" />
+  <title>OpenZCode — UI Not Built</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0d1117; color: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    .card { max-width: 520px; padding: 28px 32px; border: 1px solid #30363d; border-radius: 12px; background: #161b22; }
+    h1 { margin: 0 0 12px; font-size: 20px; font-weight: 600; }
+    p { margin: 0 0 12px; line-height: 1.5; color: #8b949e; font-size: 14px; }
+    code { display: inline-block; padding: 2px 6px; border-radius: 6px; background: #0d1117; border: 1px solid #30363d; color: #58a6ff; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <main class="card" role="alert">
+    <h1>OpenZCode UI bundle not found</h1>
+    <p>The desktop shell expects the built workbench at <code>packages/ui/dist/index.html</code>.</p>
+    <p>Please build the UI and restart the application:</p>
+    <p><code>npm run build:ui</code></p>
+  </main>
+</body>
+</html>`;
+const MISSING_UI_DATA_URL = `data:text/html;charset=utf-8,${encodeURIComponent(MISSING_UI_HTML)}`;
 
 let win = null;
 let manager = null;
@@ -58,12 +82,20 @@ function createWindow() {
     },
   });
   const uiDistIndex = path.join(__dirname, "..", "ui", "dist", "index.html");
-  const legacyIndex = path.join(__dirname, "renderer", "index.html");
-  const entryHtml =
-    process.env.OPENZCODE_LEGACY_UI !== "1" && fs.existsSync(uiDistIndex)
-      ? uiDistIndex
-      : legacyIndex;
-  win.loadFile(entryHtml);
+  let hasUiBundle = false;
+  try {
+    hasUiBundle = fs.statSync(uiDistIndex).isFile();
+  } catch {
+    hasUiBundle = false;
+  }
+  if (hasUiBundle) {
+    win.loadFile(uiDistIndex);
+  } else {
+    console.error(
+      `[openzcode-app] UI bundle missing at ${uiDistIndex}. Run "npm run build:ui" to build @openzcode/ui.`
+    );
+    win.loadURL(MISSING_UI_DATA_URL);
+  }
   win.on("closed", () => { win = null; });
 }
 
