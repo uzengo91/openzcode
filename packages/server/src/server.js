@@ -2,8 +2,9 @@
 
 const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
 const path = require("node:path");
-const { shared, host: hostPkg } = require("./deps");
+const { shared, host: hostPkg, loadChannels } = require("./deps");
 const { resolveAuthConfig, authorizeRequest } = require("./auth");
 const { DEFAULT_MAX_PAYLOAD_BYTES, sendHttpUpgradeError, handleUpgrade } = require("./websocket");
 const { resolveDefaultStaticDir, createStaticHandler } = require("./static");
@@ -11,8 +12,15 @@ const serverPkg = require("../package.json");
 
 const {
   UNIFIED_PROTOCOL_VERSION,
-  PLATFORM_METHODS,
-  PLATFORM_METHOD_SET,
+  LOCAL_PLATFORM_METHODS,
+  ENGINE_EXTENSION_METHODS,
+  REMOTE_CONTROL_METHODS,
+  CHANNELS_CONTROL_METHODS,
+  APP_CONTROL_METHODS,
+  TOPICS,
+  isLocalPlatformMethod,
+  isRemoteControlMethod,
+  isChannelsControlMethod,
   createLocalScope,
   normalizeWorkspacePath,
   workspaceKey: computeWorkspaceKey,
@@ -29,8 +37,10 @@ const {
 } = hostPkg;
 
 const DEFAULT_MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB
-const FORWARDED_NOTIFICATION_SET = new Set(DEFAULT_FORWARDED_NOTIFICATIONS);
-const REMOTE_CONTROL_METHODS = new Set(["remote/list", "remote/connect", "remote/disconnect"]);
+const FORWARDED_NOTIFICATION_SET = new Set([
+  ...DEFAULT_FORWARDED_NOTIFICATIONS,
+  ENGINE_EXTENSION_METHODS.CHECKPOINT_REWOUND,
+]);
 const URI_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
@@ -41,12 +51,114 @@ function makeCodedError(message, code, extra = {}) {
   return err;
 }
 
-function isPlatformOrTerminalMethod(method) {
-  return typeof method === "string" && (PLATFORM_METHOD_SET.has(method) || method === "terminal/list");
+function isServerControlMethod(method) {
+  return (
+    isRemoteControlMethod(method) ||
+    isChannelsControlMethod(method) ||
+    method === APP_CONTROL_METHODS.APP_CHECK_UPDATE
+  );
 }
 
-function isRemoteControlMethod(method) {
-  return typeof method === "string" && REMOTE_CONTROL_METHODS.has(method);
+function parsePairingParams(rawParams) {
+  if (!rawParams || typeof rawParams !== "object" || Array.isArray(rawParams)) {
+    return {};
+  }
+  const options = {};
+  if (rawParams.channel !== undefined && rawParams.channel !== null) {
+    if (typeof rawParams.channel !== "string") {
+      throw makeCodedError("channels/pair channel must be a string", "INVALID_PARAMS", { rpcCode: -32602 });
+    }
+    const ch = rawParams.channel.trim();
+    if (ch) options.channel = ch;
+  }
+  if (rawParams.ttlMs !== undefined) {
+    if (typeof rawParams.ttlMs !== "number" || !Number.isFinite(rawParams.ttlMs) || rawParams.ttlMs <= 0) {
+      throw makeCodedError("channels/pair ttlMs must be a positive finite number", "INVALID_PARAMS", {
+        rpcCode: -32602,
+      });
+    }
+    options.ttlMs = rawParams.ttlMs;
+  }
+  if (rawParams.maxAttempts !== undefined) {
+    if (!Number.isInteger(rawParams.maxAttempts) || rawParams.maxAttempts < 1) {
+      throw makeCodedError("channels/pair maxAttempts must be an integer >= 1", "INVALID_PARAMS", {
+        rpcCode: -32602,
+      });
+    }
+    options.maxAttempts = rawParams.maxAttempts;
+  }
+  if (rawParams.length !== undefined) {
+    if (!Number.isInteger(rawParams.length) || rawParams.length < 6 || rawParams.length > 64) {
+      throw makeCodedError("channels/pair length must be an integer between 6 and 64", "INVALID_PARAMS", {
+        rpcCode: -32602,
+      });
+    }
+    options.length = rawParams.length;
+  }
+  return options;
+}
+
+function parseConflatedTopic(rawTopic) {
+  if (typeof rawTopic !== "string") return null;
+  const trimmed = rawTopic.trim();
+  if (trimmed.startsWith("sessions-index:")) {
+    return {
+      prefix: "sessions-index:",
+      rawKey: trimmed.slice("sessions-index:".length).trim(),
+      build: (k) => TOPICS.sessionsIndexTopic(k),
+    };
+  }
+  if (trimmed.startsWith("workspace-config:")) {
+    return {
+      prefix: "workspace-config:",
+      rawKey: trimmed.slice("workspace-config:".length).trim(),
+      build: (k) => TOPICS.workspaceConfigTopic(k),
+    };
+  }
+  return null;
+}
+
+function canonicalizeTopicKey(rawTopic) {
+  const trimmed = typeof rawTopic === "string" ? rawTopic.trim() : "";
+  const conflated = parseConflatedTopic(trimmed);
+  if (!conflated) return trimmed;
+  const key = computeWorkspaceKey(conflated.rawKey);
+  return key ? conflated.build(key) : trimmed;
+}
+
+function validateAndCanonicalizeTopic(rawTopic, record) {
+  const trimmed = typeof rawTopic === "string" ? rawTopic.trim() : "";
+  const conflated = parseConflatedTopic(trimmed);
+  if (!conflated) {
+    return { upstreamTopic: trimmed, routingTopic: trimmed };
+  }
+  if (!conflated.rawKey) {
+    throw makeCodedError("Conflated topic requires a workspace key", "INVALID_PARAMS", { rpcCode: -32602 });
+  }
+  const requestedKey = computeWorkspaceKey(conflated.rawKey);
+  if (!requestedKey) {
+    throw makeCodedError("Conflated topic requires a valid workspace key", "INVALID_PARAMS", { rpcCode: -32602 });
+  }
+  const expectedKey = record ? computeWorkspaceKey(record.workspaceKey) : "";
+  const expectedPathKey =
+    record && record.scope && record.scope.workspacePath
+      ? computeWorkspaceKey(record.scope.workspacePath)
+      : "";
+  const matchesRemoteIdentity =
+    record && record.scope && record.scope.kind !== "local" && conflated.rawKey === record.workspaceKey;
+  if (
+    !matchesRemoteIdentity &&
+    requestedKey !== expectedKey &&
+    (!expectedPathKey || requestedKey !== expectedPathKey)
+  ) {
+    throw makeCodedError(`Topic workspace does not match target workspace: ${trimmed}`, "WORKSPACE_FORBIDDEN", {
+      status: 403,
+      rpcCode: -32003,
+    });
+  }
+  const routingTopic = conflated.build(requestedKey);
+  const upstreamTopic = matchesRemoteIdentity ? `${conflated.prefix}${record.workspaceKey}` : routingTopic;
+  return { upstreamTopic, routingTopic };
 }
 
 function isInsideRoot(root, candidate) {
@@ -246,11 +358,42 @@ function createOpenZCodeServer(options = {}) {
   const wsClients = new Set();
   const workspaces = new Map(); // workspaceKey -> workspace runtime record
   const remoteWorkspaceKeys = new Set();
+  const resolvedConfigDir =
+    typeof options.configDir === "string" && options.configDir.trim()
+      ? path.resolve(options.configDir.trim())
+      : options.env &&
+          typeof options.env.OPENZCODE_CONFIG_DIR === "string" &&
+          options.env.OPENZCODE_CONFIG_DIR.trim()
+        ? path.resolve(options.env.OPENZCODE_CONFIG_DIR.trim())
+        : process.env.OPENZCODE_CONFIG_DIR && process.env.OPENZCODE_CONFIG_DIR.trim()
+          ? path.resolve(process.env.OPENZCODE_CONFIG_DIR.trim())
+          : path.join(os.homedir(), ".openzcode");
+  let channelAuthStore = null;
   let httpServer = null;
   let boundAddress = null;
   let started = false;
   let closing = false;
   let stopPromise = null;
+
+  function getChannelAuthStore() {
+    if (channelAuthStore) return channelAuthStore;
+    const channelsPkg = loadChannels();
+    if (!channelsPkg || typeof channelsPkg.ChannelAuthStore !== "function") {
+      throw makeCodedError("Channels package (@openzcode/channels) is unavailable", "CHANNELS_UNAVAILABLE", {
+        status: 503,
+        rpcCode: -32000,
+      });
+    }
+    channelAuthStore = new channelsPkg.ChannelAuthStore({ configDir: resolvedConfigDir });
+    return channelAuthStore;
+  }
+
+  function refreshChannelBindings(store) {
+    if (!store || !store.filePath) return;
+    store.bindings.clear();
+    store.sessions.clear();
+    store.load();
+  }
 
   function assertRemoteAllowed() {
     if (!allowRemote) {
@@ -313,8 +456,9 @@ function createOpenZCodeServer(options = {}) {
   function broadcastToWorkspace(wsKey, method, params) {
     const record = workspaces.get(wsKey);
     if (method === "v2/projection") {
-      const topic = params && typeof params.topic === "string" ? params.topic.trim() : "";
-      if (!topic) return;
+      const rawTopic = params && typeof params.topic === "string" ? params.topic.trim() : "";
+      if (!rawTopic) return;
+      const topic = canonicalizeTopicKey(rawTopic);
 
       // Route synchronous subscribe snapshots solely to clients currently in v2/subscribe for this topic.
       if (params.type === "snapshot") {
@@ -370,6 +514,7 @@ function createOpenZCodeServer(options = {}) {
         sshBin: remoteOptions.sshBin,
         wslBin: remoteOptions.wslBin,
         dockerBin: remoteOptions.dockerBin,
+        spawnImpl: remoteOptions.spawnImpl,
         execFileImpl: remoteOptions.execFileImpl,
         getAppState: () => ({
           version: serverPkg.version,
@@ -385,14 +530,36 @@ function createOpenZCodeServer(options = {}) {
         }),
       });
 
+      const workspaceIdentity = parsed.workspaceIdentity || key;
+      const offTermData =
+        typeof platformService.onTerminalData === "function"
+          ? platformService.onTerminalData((ev) => {
+              broadcastToWorkspace(key, LOCAL_PLATFORM_METHODS.TERMINAL_DATA, {
+                ...ev,
+                workspaceKey: key,
+                workspaceIdentity,
+              });
+            })
+          : null;
+      const offTermExit =
+        typeof platformService.onTerminalExit === "function"
+          ? platformService.onTerminalExit((ev) => {
+              broadcastToWorkspace(key, LOCAL_PLATFORM_METHODS.TERMINAL_EXIT, {
+                ...ev,
+                workspaceKey: key,
+                workspaceIdentity,
+              });
+            })
+          : null;
+
       const record = {
         workspaceKey: key,
         workspacePath: parsed.workspacePath,
         scope: parsed,
         terminalManager: null,
         platformService,
-        offTermData: null,
-        offTermExit: null,
+        offTermData,
+        offTermExit,
         lease: null,
         leasePromise: null,
         offNotification: null,
@@ -411,10 +578,10 @@ function createOpenZCodeServer(options = {}) {
     });
 
     const offTermData = terminalManager.onData((ev) => {
-      broadcastToWorkspace(key, PLATFORM_METHODS.TERMINAL_DATA, ev);
+      broadcastToWorkspace(key, LOCAL_PLATFORM_METHODS.TERMINAL_DATA, ev);
     });
     const offTermExit = terminalManager.onExit((ev) => {
-      broadcastToWorkspace(key, "terminal/exit", ev);
+      broadcastToWorkspace(key, LOCAL_PLATFORM_METHODS.TERMINAL_EXIT, ev);
     });
 
     const platformService = createPlatformService({
@@ -560,7 +727,7 @@ function createOpenZCodeServer(options = {}) {
     const normalizedMethod = method.trim();
     const safeParams = params && typeof params === "object" && !Array.isArray(params) ? params : {};
 
-    if (normalizedMethod === "remote/list") {
+    if (normalizedMethod === REMOTE_CONTROL_METHODS.REMOTE_LIST) {
       const list = [];
       for (const key of remoteWorkspaceKeys) {
         const rec = workspaces.get(key);
@@ -580,7 +747,7 @@ function createOpenZCodeServer(options = {}) {
       };
     }
 
-    if (normalizedMethod === "remote/connect") {
+    if (normalizedMethod === REMOTE_CONTROL_METHODS.REMOTE_CONNECT) {
       assertRemoteAllowed();
       const raw = safeParams.uri !== undefined ? safeParams.uri : safeParams.scope;
       if (raw === undefined || raw === null || raw === "") {
@@ -629,7 +796,7 @@ function createOpenZCodeServer(options = {}) {
       };
     }
 
-    if (normalizedMethod === "remote/disconnect") {
+    if (normalizedMethod === REMOTE_CONTROL_METHODS.REMOTE_DISCONNECT) {
       const targetKey = typeof safeParams.workspaceKey === "string" ? safeParams.workspaceKey.trim() : "";
       if (!targetKey) {
         throw makeCodedError("remote/disconnect requires a non-empty workspaceKey", "INVALID_PARAMS", {
@@ -654,7 +821,27 @@ function createOpenZCodeServer(options = {}) {
       return { ok: true, disconnected: true, workspaceKey: targetKey };
     }
 
-    if (isPlatformOrTerminalMethod(normalizedMethod)) {
+    if (normalizedMethod === CHANNELS_CONTROL_METHODS.CHANNELS_STATUS) {
+      const store = getChannelAuthStore();
+      refreshChannelBindings(store);
+      return store.getStatus();
+    }
+
+    if (normalizedMethod === CHANNELS_CONTROL_METHODS.CHANNELS_PAIR) {
+      const pairOptions = parsePairingParams(safeParams);
+      const store = getChannelAuthStore();
+      return store.generatePairingCode(pairOptions);
+    }
+
+    if (normalizedMethod === APP_CONTROL_METHODS.APP_CHECK_UPDATE) {
+      throw makeCodedError(
+        "app/checkUpdate is only supported in the desktop app",
+        "METHOD_NOT_FOUND",
+        { rpcCode: -32601 }
+      );
+    }
+
+    if (isLocalPlatformMethod(normalizedMethod)) {
       return record.platformService.call(normalizedMethod, safeParams);
     }
 
@@ -665,85 +852,87 @@ function createOpenZCodeServer(options = {}) {
       if (!validated.ok) {
         throw makeCodedError(validated.error, "INVALID_PARAMS", { rpcCode: -32602 });
       }
-      const { topic } = validated.value;
+      const { upstreamTopic, routingTopic } = validateAndCanonicalizeTopic(validated.value.topic, record);
+      const subscribeParams = { ...validated.value, topic: upstreamTopic };
       if (client) {
         client.workspaceKeys.add(record.workspaceKey);
         const topicMap = getClientTopicMap(client, record.workspaceKey, true);
         const subscribingSet = getClientSubscribingSet(client, record.workspaceKey, true);
         // Register before calling handle.subscribe so synchronous snapshot pushes are delivered.
-        let subSet = topicMap.get(topic);
+        let subSet = topicMap.get(routingTopic);
         const created = !subSet;
         if (!subSet) {
           subSet = new Set();
-          topicMap.set(topic, subSet);
+          topicMap.set(routingTopic, subSet);
         }
-        subscribingSet.add(topic);
+        subscribingSet.add(routingTopic);
         try {
-          const result = await lease.handle.subscribe(validated.value);
+          const result = await lease.handle.subscribe(subscribeParams);
           if (result && typeof result.subscriptionId === "string" && result.subscriptionId.trim()) {
             subSet.add(result.subscriptionId.trim());
           }
           return result;
         } catch (err) {
           if (created && subSet.size === 0) {
-            topicMap.delete(topic);
+            topicMap.delete(routingTopic);
             if (topicMap.size === 0) client.subscriptionsByWorkspace.delete(record.workspaceKey);
           }
           throw err;
         } finally {
-          subscribingSet.delete(topic);
+          subscribingSet.delete(routingTopic);
           if (subscribingSet.size === 0) client.subscribingByWorkspace.delete(record.workspaceKey);
         }
       }
-      return lease.handle.subscribe(validated.value);
+      return lease.handle.subscribe(subscribeParams);
     }
 
     if (normalizedMethod === "v2/unsubscribe") {
-      const topic = typeof safeParams.topic === "string" ? safeParams.topic.trim() : "";
-      if (!topic) {
+      const rawTopic = typeof safeParams.topic === "string" ? safeParams.topic.trim() : "";
+      if (!rawTopic) {
         throw makeCodedError("topic must be a non-empty string", "INVALID_PARAMS", { rpcCode: -32602 });
       }
+      const { upstreamTopic, routingTopic } = validateAndCanonicalizeTopic(rawTopic, record);
       if (client) {
         const requestedSubId =
           typeof safeParams.subscriptionId === "string" && safeParams.subscriptionId.trim()
             ? safeParams.subscriptionId.trim()
             : null;
         const topicMap = client.subscriptionsByWorkspace.get(record.workspaceKey);
-        const subSet = topicMap ? topicMap.get(topic) : undefined;
+        const subSet = topicMap ? topicMap.get(routingTopic) : undefined;
         if (!subSet) {
           return { ok: true, removed: 0 };
         }
         if (requestedSubId) {
           subSet.delete(requestedSubId);
           if (subSet.size === 0) {
-            topicMap.delete(topic);
+            topicMap.delete(routingTopic);
             if (topicMap.size === 0) client.subscriptionsByWorkspace.delete(record.workspaceKey);
           }
-          return lease.handle.unsubscribe({ topic, subscriptionId: requestedSubId });
+          return lease.handle.unsubscribe({ topic: upstreamTopic, subscriptionId: requestedSubId });
         }
         // Unsubscribe only this client's subscriptionIds so sibling clients remain subscribed.
         const ids = Array.from(subSet);
-        topicMap.delete(topic);
+        topicMap.delete(routingTopic);
         if (topicMap.size === 0) client.subscriptionsByWorkspace.delete(record.workspaceKey);
         if (ids.length === 0) {
           const anyOtherSubscribed = Array.from(wsClients).some((c) => {
             if (c === client) return false;
             const otherMap = c.subscriptionsByWorkspace.get(record.workspaceKey);
-            return Boolean(otherMap && otherMap.has(topic));
+            return Boolean(otherMap && otherMap.has(routingTopic));
           });
           if (!anyOtherSubscribed) {
-            return lease.handle.unsubscribe({ topic });
+            return lease.handle.unsubscribe({ topic: upstreamTopic });
           }
           return { ok: true, removed: 0 };
         }
         let removed = 0;
         for (const id of ids) {
-          const res = await lease.handle.unsubscribe({ topic, subscriptionId: id });
+          const res = await lease.handle.unsubscribe({ topic: upstreamTopic, subscriptionId: id });
           if (res && typeof res.removed === "number") removed += res.removed;
         }
         return { ok: true, removed };
       }
-      return lease.handle.unsubscribe(safeParams);
+      return lease.handle.unsubscribe({ ...safeParams, topic: upstreamTopic });
     }
 
     if (normalizedMethod === "v2/command") {
@@ -758,7 +947,8 @@ function createOpenZCodeServer(options = {}) {
           rpcCode: -32602,
         });
       }
-      return lease.handle.snapshot(topic || sessionId);
+      const { upstreamTopic } = validateAndCanonicalizeTopic(topic || sessionId, record);
+      return lease.handle.snapshot(upstreamTopic);
     }
 
     // Pass through legacy RPC methods (session/*, config/*, mcp/*, checkpoint/*, sandbox/*, etc.).
@@ -851,7 +1041,7 @@ function createOpenZCodeServer(options = {}) {
         return;
       }
       try {
-        const record = isRemoteControlMethod(body.method.trim())
+        const record = isServerControlMethod(body.method.trim())
           ? null
           : resolveTargetRecord({
               workspace: body.workspace,
@@ -996,7 +1186,7 @@ function createOpenZCodeServer(options = {}) {
       const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
       try {
         let record = null;
-        if (!isRemoteControlMethod(msg.method.trim())) {
+        if (!isServerControlMethod(msg.method.trim())) {
           record = resolveTargetRecord(
             { workspace: msg.workspace, workspaceKey: msg.workspaceKey },
             client.workspaceKey

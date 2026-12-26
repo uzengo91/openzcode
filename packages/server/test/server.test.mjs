@@ -13,7 +13,18 @@ const require = createRequire(import.meta.url);
 const shared = require("../../shared");
 const serverPkg = require("../src/index.js");
 
-const { TOPICS, PLATFORM_METHODS, UNIFIED_PROTOCOL_VERSION } = shared;
+const {
+  TOPICS,
+  PLATFORM_METHODS,
+  LOCAL_PLATFORM_METHODS,
+  LOCAL_PLATFORM_METHOD_SET,
+  ENGINE_EXTENSION_METHODS,
+  REMOTE_CONTROL_METHODS,
+  CHANNELS_CONTROL_METHODS,
+  APP_CONTROL_METHODS,
+  UNIFIED_PROTOCOL_VERSION,
+} = shared;
+const { ChannelAuthStore } = require("../../channels");
 const {
   WS_GUID,
   OPCODES,
@@ -24,6 +35,8 @@ const {
   isLoopbackHost,
   parseArgs,
   startServerFromArgs,
+  buildBrowserOpenCommand,
+  openBrowser,
 } = serverPkg;
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1392,4 +1405,685 @@ test("websocket: native globalThis.WebSocket passes RFC 6455 Sec-WebSocket-Accep
   }
 });
 
+// ---------------------------------------------------------------------------
+// 8. Phase 4 Wave 2: routing hygiene, channels RPC, remote terminal events,
+//    conflated topics, and CLI --open/--no-open/--allowed-workspaces/--allow-remote
+// ---------------------------------------------------------------------------
 
+test("routing hygiene: LOCAL_PLATFORM_METHOD_SET excludes engine/remote/channels/app-control methods", async () => {
+  const root = fs.realpathSync(makeTempDir());
+  const configDir = path.join(root, "config");
+  fs.mkdirSync(configDir, { recursive: true });
+
+  const nonLocalMethods = [
+    ENGINE_EXTENSION_METHODS.CHECKPOINT_LIST,
+    ENGINE_EXTENSION_METHODS.CHECKPOINT_REWOUND,
+    ENGINE_EXTENSION_METHODS.SANDBOX_STATUS,
+    REMOTE_CONTROL_METHODS.REMOTE_LIST,
+    REMOTE_CONTROL_METHODS.REMOTE_CONNECT,
+    REMOTE_CONTROL_METHODS.REMOTE_DISCONNECT,
+    CHANNELS_CONTROL_METHODS.CHANNELS_STATUS,
+    CHANNELS_CONTROL_METHODS.CHANNELS_PAIR,
+    APP_CONTROL_METHODS.APP_CHECK_UPDATE,
+  ];
+  for (const method of nonLocalMethods) {
+    assert.equal(LOCAL_PLATFORM_METHOD_SET.has(method), false, `${method} must not be in LOCAL_PLATFORM_METHOD_SET`);
+  }
+  assert.equal(LOCAL_PLATFORM_METHOD_SET.has(LOCAL_PLATFORM_METHODS.TERMINAL_LIST), true);
+
+  const engineCalls = [];
+  let acquireCount = 0;
+  const mockPool = {
+    async acquire() {
+      acquireCount += 1;
+      return {
+        handle: {
+          isReady: true,
+          onNotification: () => () => {},
+          onStatus: () => () => {},
+          async request(method, params) {
+            engineCalls.push({ method, params });
+            if (method === ENGINE_EXTENSION_METHODS.CHECKPOINT_LIST) {
+              return { checkpoints: [{ id: "ckpt_1" }] };
+            }
+            if (method === ENGINE_EXTENSION_METHODS.SANDBOX_STATUS) {
+              return { enabled: true, backend: "mock" };
+            }
+            return { ok: true };
+          },
+          async subscribe() {
+            return { ok: true, subscriptionId: "sub_1" };
+          },
+          async unsubscribe() {
+            return { ok: true, removed: 1 };
+          },
+          async snapshot() {
+            return { type: "snapshot", snapshot: {} };
+          },
+        },
+        release() {},
+      };
+    },
+    get() {
+      return null;
+    },
+    async closeWorkspace() {},
+    async shutdownAll() {},
+  };
+
+  const server = createOpenZCodeServer({
+    host: "127.0.0.1",
+    port: 0,
+    workspace: root,
+    configDir,
+    pool: mockPool,
+    staticDir: null,
+    ptyModule: null,
+  });
+
+  try {
+    const info = await server.start();
+
+    // Server-level control methods and app/checkUpdate must never spawn/acquire the engine or hit platformService.
+    const updateRes = await postJson(`${info.url}/api/rpc`, {
+      method: APP_CONTROL_METHODS.APP_CHECK_UPDATE,
+    });
+    assert.equal(updateRes.json.ok, false);
+    assert.equal(updateRes.json.error.code, "METHOD_NOT_FOUND");
+    assert.equal(updateRes.json.error.rpcCode, -32601);
+
+    const remoteRes = await postJson(`${info.url}/api/rpc`, {
+      method: REMOTE_CONTROL_METHODS.REMOTE_LIST,
+    });
+    assert.equal(remoteRes.status, 200);
+    assert.equal(remoteRes.json.ok, true);
+    assert.equal(remoteRes.json.result.enabled, false);
+
+    const chStatusRes = await postJson(`${info.url}/api/rpc`, {
+      method: CHANNELS_CONTROL_METHODS.CHANNELS_STATUS,
+    });
+    assert.equal(chStatusRes.status, 200);
+    assert.equal(chStatusRes.json.ok, true);
+    assert.equal(acquireCount, 0, "control methods must not acquire engine");
+
+    // terminal/list routes to local platformService without acquiring engine.
+    const termListRes = await postJson(`${info.url}/api/rpc`, {
+      method: LOCAL_PLATFORM_METHODS.TERMINAL_LIST,
+    });
+    assert.equal(termListRes.status, 200);
+    assert.equal(termListRes.json.ok, true);
+    assert.deepEqual(termListRes.json.result, { terminals: [] });
+    assert.equal(acquireCount, 0, "terminal/list must stay on local platformService");
+
+    // Engine extension methods route to engine, NOT local platformService.
+    const ckptRes = await postJson(`${info.url}/api/rpc`, {
+      method: ENGINE_EXTENSION_METHODS.CHECKPOINT_LIST,
+      params: { sessionId: "s1" },
+    });
+    assert.equal(ckptRes.status, 200);
+    assert.deepEqual(ckptRes.json.result, { checkpoints: [{ id: "ckpt_1" }] });
+
+    const sandboxRes = await postJson(`${info.url}/api/rpc`, {
+      method: ENGINE_EXTENSION_METHODS.SANDBOX_STATUS,
+    });
+    assert.equal(sandboxRes.status, 200);
+    assert.deepEqual(sandboxRes.json.result, { enabled: true, backend: "mock" });
+    assert.deepEqual(
+      engineCalls.map((c) => c.method),
+      [ENGINE_EXTENSION_METHODS.CHECKPOINT_LIST, ENGINE_EXTENSION_METHODS.SANDBOX_STATUS]
+    );
+  } finally {
+    await server.stop();
+    cleanupDir(root);
+  }
+});
+
+test("channels RPC: sanitized channels/status, channels/pair TTL/validation, shared persistence, and auth enforcement", async () => {
+  const root = fs.realpathSync(makeTempDir());
+  const ws = path.join(root, "ws");
+  const configDir = path.join(root, "cfg");
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(configDir, { recursive: true });
+
+  const sharedStore = new ChannelAuthStore({ configDir });
+  sharedStore.bind({ channel: "telegram", userId: "u1", chatId: "c1", pairedAt: 1700000000000 });
+  sharedStore.setActiveSession("telegram", "c1", "sess_ch_1");
+
+  const prevConfigEnv = process.env.OPENZCODE_CONFIG_DIR;
+  process.env.OPENZCODE_CONFIG_DIR = configDir;
+
+  const server = createOpenZCodeServer({
+    host: "127.0.0.1",
+    port: 0,
+    workspace: ws,
+    token: "ch-secret",
+    staticDir: null,
+    ptyModule: null,
+  });
+
+  try {
+    const info = await server.start();
+    const authHeaders = { Authorization: "Bearer ch-secret" };
+
+    // Token protection applies to channels/* RPCs
+    const unauthStatus = await postJson(`${info.url}/api/rpc`, {
+      method: CHANNELS_CONTROL_METHODS.CHANNELS_STATUS,
+    });
+    assert.equal(unauthStatus.status, 401);
+
+    const status1 = await postJson(
+      `${info.url}/api/rpc`,
+      { method: CHANNELS_CONTROL_METHODS.CHANNELS_STATUS },
+      authHeaders
+    );
+    assert.equal(status1.status, 200);
+    assert.equal(status1.json.ok, true);
+    assert.equal(status1.json.result.bindingCount, 1);
+    assert.equal(status1.json.result.activePairingCount, 0);
+    assert.equal(status1.json.result.bindings[0].channel, "telegram");
+    assert.equal(status1.json.result.bindings[0].sessionId, "sess_ch_1");
+
+    // Generate pairing code with custom TTL and channel
+    const before = Date.now();
+    const pairRes = await postJson(
+      `${info.url}/api/rpc`,
+      {
+        method: CHANNELS_CONTROL_METHODS.CHANNELS_PAIR,
+        params: { channel: "feishu", ttlMs: 120_000, maxAttempts: 4, length: 10 },
+      },
+      authHeaders
+    );
+    assert.equal(pairRes.status, 200);
+    assert.equal(pairRes.json.ok, true);
+    const { code, expiresAt, ttlMs, maxAttempts, channel } = pairRes.json.result;
+    assert.equal(typeof code, "string");
+    assert.equal(code.length, 10);
+    assert.equal(ttlMs, 120_000);
+    assert.equal(maxAttempts, 4);
+    assert.equal(channel, "feishu");
+    assert.ok(expiresAt >= before + 119_000);
+
+    // Invalid pairing params fail with -32602
+    const badPair = await postJson(
+      `${info.url}/api/rpc`,
+      {
+        method: CHANNELS_CONTROL_METHODS.CHANNELS_PAIR,
+        params: { ttlMs: -5 },
+      },
+      authHeaders
+    );
+    assert.equal(badPair.status, 400);
+    assert.equal(badPair.json.error.rpcCode, -32602);
+
+    // Subsequent external binding written to <configDir>/channels-bindings.json is picked up,
+    // while activePairingCount increments and neither plaintext code nor digest is leaked.
+    sharedStore.bind({ channel: "feishu", userId: "u2", chatId: "c2", pairedAt: 1700000001000 });
+    const status2 = await postJson(
+      `${info.url}/api/rpc`,
+      { method: CHANNELS_CONTROL_METHODS.CHANNELS_STATUS },
+      authHeaders
+    );
+    assert.equal(status2.status, 200);
+    assert.equal(status2.json.result.bindingCount, 2);
+    assert.equal(status2.json.result.activePairingCount, 1);
+    const serialized = JSON.stringify(status2.json.result);
+    const codeDigestHex = crypto.createHash("sha256").update(code, "utf8").digest("hex");
+    assert.equal(serialized.includes(code), false, "channels/status must never leak pairing code");
+    assert.equal(serialized.includes(codeDigestHex), false, "channels/status must never leak pairing digest");
+    assert.equal(serialized.includes("digest"), false, "channels/status must never expose digest field");
+  } finally {
+    if (prevConfigEnv === undefined) delete process.env.OPENZCODE_CONFIG_DIR;
+    else process.env.OPENZCODE_CONFIG_DIR = prevConfigEnv;
+    await server.stop();
+    cleanupDir(root);
+  }
+});
+
+test("remote terminal events: terminal/data and terminal/exit broadcast with workspaceIdentity and clean up on disconnect", async () => {
+  if (process.platform === "win32") {
+    return;
+  }
+  const root = fs.realpathSync(makeTempDir());
+  const localWs = path.join(root, "local-ws");
+  const remoteWs = path.join(root, "remote-ws");
+  fs.mkdirSync(localWs, { recursive: true });
+  fs.mkdirSync(remoteWs, { recursive: true });
+
+  const mockCli = path.join(root, "mock-openzcode");
+  fs.writeFileSync(
+    mockCli,
+    `#!/usr/bin/env node
+"use strict";
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  while (true) {
+    const nl = buf.indexOf("\\n");
+    if (nl === -1) break;
+    const line = buf.slice(0, nl).replace(/\\r$/, "");
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2.0", workspaceKey: msg.params.workspaceKey } });
+    } else {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Unknown: " + msg.method } });
+    }
+  }
+});
+`,
+    { mode: 0o755 }
+  );
+
+  const mockSsh = path.join(root, "mock-ssh");
+  fs.writeFileSync(
+    mockSsh,
+    `#!/usr/bin/env node
+"use strict";
+const { spawn } = require("node:child_process");
+const args = process.argv.slice(2);
+const ddIdx = args.indexOf("--");
+const remoteCmd = args[ddIdx + 2];
+const child = spawn("/bin/sh", ["-c", remoteCmd], { stdio: "inherit" });
+process.on("SIGTERM", () => { try { child.kill("SIGTERM"); } catch {} });
+process.on("SIGHUP", () => { try { child.kill("SIGHUP"); } catch {} });
+child.on("exit", (code, signal) => {
+  if (signal) process.kill(process.pid, signal);
+  process.exit(code === null ? 1 : code);
+});
+`,
+    { mode: 0o755 }
+  );
+
+  const sshUri = `ssh://alice@devbox${remoteWs}`;
+  const server = createOpenZCodeServer({
+    host: "127.0.0.1",
+    port: 0,
+    workspace: localWs,
+    allowRemote: true,
+    staticDir: null,
+    ptyModule: null,
+    sshBin: mockSsh,
+  });
+
+  let wsRemote = null;
+  let wsLocalOnly = null;
+  try {
+    const info = await server.start();
+    wsRemote = await connectRawWs(info.wsUrl);
+    wsLocalOnly = await connectRawWs(info.wsUrl);
+
+    const conn = await wsRemote.rpc(REMOTE_CONTROL_METHODS.REMOTE_CONNECT, {
+      uri: sshUri,
+      remoteCli: mockCli,
+    });
+    assert.equal(conn.workspaceIdentity, sshUri);
+
+    const term = await wsRemote.rpc(
+      LOCAL_PLATFORM_METHODS.TERMINAL_CREATE,
+      { cwd: ".", shell: "/bin/sh" },
+      { workspaceKey: sshUri }
+    );
+    assert.equal(term.mode, "remote-pipe");
+
+    const marker = "REMOTE_TERM_WS_OK";
+    await wsRemote.rpc(
+      LOCAL_PLATFORM_METHODS.TERMINAL_WRITE,
+      { terminalId: term.terminalId, data: `echo ${marker}\n` },
+      { workspaceKey: sshUri }
+    );
+
+    const dataEvent = await waitFor(
+      () => {
+        const matches = wsRemote.notifications.filter(
+          (n) =>
+            n.method === LOCAL_PLATFORM_METHODS.TERMINAL_DATA &&
+            n.params.terminalId === term.terminalId
+        );
+        const combined = matches.map((m) => m.params.data).join("");
+        return combined.includes(marker) ? matches[0] : null;
+      },
+      { timeoutMs: 4000, message: "Expected remote terminal/data notification over WS" }
+    );
+    assert.equal(dataEvent.params.workspaceIdentity, sshUri);
+    assert.equal(dataEvent.params.workspaceKey, sshUri);
+
+    // Local-only client must not receive remote workspace terminal events.
+    assert.equal(
+      wsLocalOnly.notifications.some(
+        (n) =>
+          n.method === LOCAL_PLATFORM_METHODS.TERMINAL_DATA &&
+          n.params.terminalId === term.terminalId
+      ),
+      false
+    );
+
+    await wsRemote.rpc(
+      LOCAL_PLATFORM_METHODS.TERMINAL_KILL,
+      { terminalId: term.terminalId },
+      { workspaceKey: sshUri }
+    );
+    const exitEvent = await waitFor(
+      () =>
+        wsRemote.notifications.find(
+          (n) =>
+            n.method === LOCAL_PLATFORM_METHODS.TERMINAL_EXIT &&
+            n.params.terminalId === term.terminalId
+        ),
+      { timeoutMs: 4000, message: "Expected remote terminal/exit notification over WS" }
+    );
+    assert.equal(exitEvent.params.workspaceIdentity, sshUri);
+    assert.equal(exitEvent.params.workspaceKey, sshUri);
+
+    // Creating a second terminal and disconnecting must tear it down and stop emitting events.
+    const term2 = await wsRemote.rpc(
+      LOCAL_PLATFORM_METHODS.TERMINAL_CREATE,
+      { cwd: ".", shell: "/bin/sh" },
+      { workspaceKey: sshUri }
+    );
+    const disconn = await wsRemote.rpc(REMOTE_CONTROL_METHODS.REMOTE_DISCONNECT, {
+      workspaceKey: sshUri,
+    });
+    assert.deepEqual(disconn, { ok: true, disconnected: true, workspaceKey: sshUri });
+    await delay(100);
+    assert.equal(
+      wsRemote.notifications.some(
+        (n) =>
+          n.method === LOCAL_PLATFORM_METHODS.TERMINAL_EXIT &&
+          n.params.terminalId === term2.terminalId
+      ),
+      false,
+      "listeners must be detached before disconnect teardown"
+    );
+  } finally {
+    if (wsRemote) wsRemote.socket.destroy();
+    if (wsLocalOnly) wsLocalOnly.socket.destroy();
+    await server.stop();
+    cleanupDir(root);
+  }
+});
+
+test("conflated topics: sessions-index and workspace-config snapshot/subscribe/broadcast and cross-workspace isolation", async () => {
+  const root = fs.realpathSync(makeTempDir());
+  const ws1 = path.join(root, "ws1");
+  const ws2 = path.join(root, "ws2");
+  const configDir = path.join(root, "config");
+  fs.mkdirSync(ws1, { recursive: true });
+  fs.mkdirSync(ws2, { recursive: true });
+  fs.mkdirSync(configDir, { recursive: true });
+
+  const server = createOpenZCodeServer({
+    host: "127.0.0.1",
+    port: 0,
+    workspace: ws1,
+    allowedWorkspaces: [ws1, ws2],
+    cliPath: REPO_CLI_ENTRY,
+    execPath: process.execPath,
+    useElectronAsNode: false,
+    keepWarmMs: 500,
+    ptyModule: null,
+    env: {
+      OPENZCODE_CONFIG_DIR: configDir,
+      OPENZCODE_AUTOMATION_TICK_MS: "600000",
+    },
+  });
+
+  let wsClient1 = null;
+  let wsClient2 = null;
+  try {
+    const info = await server.start();
+    wsClient1 = await connectRawWs(`${info.wsUrl}?workspace=${encodeURIComponent(ws1)}`);
+    wsClient2 = await connectRawWs(`${info.wsUrl}?workspace=${encodeURIComponent(ws2)}`);
+
+    const idxTopic1 = TOPICS.sessionsIndexTopic(ws1);
+    const cfgTopic1 = TOPICS.workspaceConfigTopic(ws1);
+    const idxTopic2 = TOPICS.sessionsIndexTopic(ws2);
+    const cfgTopic2 = TOPICS.workspaceConfigTopic(ws2);
+
+    // Cross-workspace topic subscription/snapshot must be denied.
+    await assert.rejects(
+      wsClient1.rpc("v2/subscribe", { topic: idxTopic2 }),
+      (err) => err.code === -32003
+    );
+    await assert.rejects(
+      wsClient1.rpc("v2/snapshot", { topic: cfgTopic2 }),
+      (err) => err.code === -32003
+    );
+
+    // Trailing slash topic input must canonicalize cleanly and still receive pushed frames.
+    const subIdx1 = await wsClient1.rpc("v2/subscribe", { topic: `${idxTopic1}/` });
+    assert.equal(subIdx1.ok, true);
+    assert.equal(subIdx1.topic, idxTopic1);
+
+    const subCfg1 = await wsClient1.rpc("v2/subscribe", { topic: `${cfgTopic1}/` });
+    assert.equal(subCfg1.ok, true);
+    assert.equal(subCfg1.topic, cfgTopic1);
+
+    const subIdx2 = await wsClient2.rpc("v2/subscribe", { topic: idxTopic2 });
+    assert.equal(subIdx2.ok, true);
+
+    await waitFor(
+      () =>
+        wsClient1.notifications.some((n) => n.method === "v2/projection" && n.params.topic === idxTopic1) &&
+        wsClient1.notifications.some((n) => n.method === "v2/projection" && n.params.topic === cfgTopic1),
+      { timeoutMs: 4000, message: "Expected initial sessions-index and workspace-config snapshots" }
+    );
+
+    const snapIdx = await wsClient1.rpc("v2/snapshot", { topic: `${idxTopic1}/` });
+    assert.equal(snapIdx.topic, idxTopic1);
+    const snapCfg = await wsClient1.rpc("v2/snapshot", { topic: `${cfgTopic1}/` });
+    assert.equal(snapCfg.topic, cfgTopic1);
+
+    // Creating a session on ws1 pushes sessions-index update to wsClient1 and NOT wsClient2.
+    const beforeIdxCount = wsClient1.notifications.filter(
+      (n) => n.method === "v2/projection" && n.params.topic === idxTopic1
+    ).length;
+    const createAck = await wsClient1.rpc("v2/command", {
+      protocolVersion: "2.0",
+      commandId: "cmd_idx_create_1",
+      clientId: "idx-test",
+      sessionId: "",
+      type: "createSession",
+      payload: { title: "Indexed Session" },
+    });
+    assert.equal(createAck.status, "accepted");
+
+    await waitFor(
+      () =>
+        wsClient1.notifications.filter(
+          (n) => n.method === "v2/projection" && n.params.topic === idxTopic1
+        ).length > beforeIdxCount,
+      { timeoutMs: 4000, message: "Expected updated sessions-index push after createSession" }
+    );
+    assert.equal(
+      wsClient2.notifications.some((n) => n.method === "v2/projection" && n.params.topic === idxTopic1),
+      false
+    );
+
+    // Push workspace-config frame on ws1 -> delivered to wsClient1 and NOT wsClient2.
+    const entryW1 = server.pool.get(ws1);
+    assert.ok(entryW1 && entryW1.handle);
+    entryW1.handle._emitNotification("v2/projection", {
+      type: "snapshot",
+      topic: cfgTopic1,
+      logEpoch: 1,
+      seq: 99,
+      revision: 99,
+      snapshot: { workspaceKey: ws1, marker: "cfg-updated" },
+    });
+    await waitFor(
+      () =>
+        wsClient1.notifications.some(
+          (n) =>
+            n.method === "v2/projection" &&
+            n.params.topic === cfgTopic1 &&
+            n.params.snapshot &&
+            n.params.snapshot.marker === "cfg-updated"
+        ),
+      { timeoutMs: 2000, message: "Expected workspace-config push to wsClient1" }
+    );
+    assert.equal(
+      wsClient2.notifications.some((n) => n.method === "v2/projection" && n.params.topic === cfgTopic1),
+      false
+    );
+
+    const unsub = await wsClient1.rpc("v2/unsubscribe", { topic: `${cfgTopic1}/` });
+    assert.equal(unsub.ok, true);
+  } finally {
+    if (wsClient1) wsClient1.socket.destroy();
+    if (wsClient2) wsClient2.socket.destroy();
+    await server.stop();
+    cleanupDir(root);
+  }
+});
+
+test("cli flags: --open/--no-open, --allowed-workspaces, --allow-remote, and browser URL validation", async () => {
+  const root = fs.realpathSync(makeTempDir());
+  const wsA = path.join(root, "wsA");
+  const wsB = path.join(root, "wsB");
+  const wsC = path.join(root, "wsC");
+  fs.mkdirSync(wsA, { recursive: true });
+  fs.mkdirSync(wsB, { recursive: true });
+  fs.mkdirSync(wsC, { recursive: true });
+
+  try {
+    const parsedDefault = parseArgs([]);
+    assert.equal(parsedDefault.open, false);
+    assert.equal(parsedDefault.allowRemote, false);
+    assert.equal(parsedDefault.allowedWorkspaces, undefined);
+
+    const parsedFull = parseArgs([
+      "--open",
+      "--allow-remote",
+      "--allowed-workspaces",
+      `${wsA}, ${wsB}`,
+    ]);
+    assert.equal(parsedFull.open, true);
+    assert.equal(parsedFull.allowRemote, true);
+    assert.deepEqual(parsedFull.allowedWorkspaces, [wsA, wsB]);
+
+    const parsedNoOpen = parseArgs(["--open", "--no-open", "--allowed-workspaces=*"]);
+    assert.equal(parsedNoOpen.open, false);
+    assert.equal(parsedNoOpen.allowedWorkspaces, "*");
+
+    assert.throws(() => parseArgs(["--allowed-workspaces", ""]), /cannot be empty/);
+    assert.throws(() => parseArgs(["--allowed-workspaces", `${wsA},*`]), /alone/);
+
+    // Help text advertises all new flags.
+    const helpLogs = [];
+    await startServerFromArgs(["--help"], { log: (m) => helpLogs.push(m), registerSignals: false });
+    assert.match(helpLogs[0], /--allowed-workspaces/);
+    assert.match(helpLogs[0], /--allow-remote/);
+    assert.match(helpLogs[0], /--open/);
+    assert.match(helpLogs[0], /--no-open/);
+
+    // Browser command builder uses safe argv across OSes and rejects non-loopback / non-HTTP URLs.
+    assert.deepEqual(buildBrowserOpenCommand("http://127.0.0.1:3800/?token=abc", "linux"), {
+      cmd: "xdg-open",
+      args: ["http://127.0.0.1:3800/?token=abc"],
+    });
+    assert.deepEqual(buildBrowserOpenCommand("http://localhost:3800/", "darwin"), {
+      cmd: "open",
+      args: ["http://localhost:3800/"],
+    });
+    assert.deepEqual(buildBrowserOpenCommand("https://[::1]:3800/", "win32"), {
+      cmd: "rundll32.exe",
+      args: ["url.dll,FileProtocolHandler", "https://[::1]:3800/"],
+    });
+    assert.throws(() => buildBrowserOpenCommand("file:///etc/passwd", "linux"), /protocol/);
+    assert.throws(() => buildBrowserOpenCommand("javascript:alert(1)", "linux"), /protocol/);
+    assert.throws(() => buildBrowserOpenCommand("http://evil.example:3800/", "linux"), /loopback/);
+    assert.throws(() => buildBrowserOpenCommand("http://127.0.0.1:3800/\n--evil", "linux"), /invalid URL/);
+
+    const calls = [];
+    await openBrowser("http://127.0.0.1:3800/", {
+      platform: "linux",
+      execFileImpl(cmd, args, opts, cb) {
+        calls.push({ cmd, args, opts });
+        cb(null);
+      },
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].cmd, "xdg-open");
+    assert.equal(calls[0].opts.shell, false);
+
+    // Non-TTY / CI / --no-open never open a browser.
+    const openedUrls = [];
+    const opener = (url) => {
+      openedUrls.push(url);
+    };
+
+    const nonTty = await startServerFromArgs(
+      ["--workspace", wsA, "--port", "0", "--open", "--allowed-workspaces", `${wsA},${wsB}`, "--allow-remote"],
+      { log: () => {}, registerSignals: false, openBrowserImpl: opener, isTTY: false, env: {} }
+    );
+    try {
+      assert.equal(nonTty.browserOpened, false);
+      assert.equal(openedUrls.length, 0);
+
+      // Verify --allowed-workspaces and --allow-remote were passed into createOpenZCodeServer.
+      const remoteList = await postJson(`${nonTty.info.url}/api/rpc`, { method: REMOTE_CONTROL_METHODS.REMOTE_LIST });
+      assert.equal(remoteList.json.result.enabled, true);
+
+      const okB = await postJson(`${nonTty.info.url}/api/rpc`, {
+        workspace: wsB,
+        method: LOCAL_PLATFORM_METHODS.APP_STATE,
+      });
+      assert.equal(okB.status, 200);
+
+      const denyC = await postJson(`${nonTty.info.url}/api/rpc`, {
+        workspace: wsC,
+        method: LOCAL_PLATFORM_METHODS.APP_STATE,
+      });
+      assert.equal(denyC.status, 403);
+    } finally {
+      await nonTty.stop();
+    }
+
+    const ciRun = await startServerFromArgs(["--workspace", wsA, "--port", "0", "--open"], {
+      log: () => {},
+      registerSignals: false,
+      openBrowserImpl: opener,
+      isTTY: true,
+      env: { CI: "true" },
+    });
+    try {
+      assert.equal(ciRun.browserOpened, false);
+      assert.equal(openedUrls.length, 0);
+    } finally {
+      await ciRun.stop();
+    }
+
+    const noOpenRun = await startServerFromArgs(["--workspace", wsA, "--port", "0", "--open", "--no-open"], {
+      log: () => {},
+      registerSignals: false,
+      openBrowserImpl: opener,
+      isTTY: true,
+      env: {},
+    });
+    try {
+      assert.equal(noOpenRun.browserOpened, false);
+      assert.equal(openedUrls.length, 0);
+    } finally {
+      await noOpenRun.stop();
+    }
+
+    const ttyOpen = await startServerFromArgs(["--workspace", wsA, "--port", "0", "--open"], {
+      log: () => {},
+      registerSignals: false,
+      openBrowserImpl: opener,
+      isTTY: true,
+      env: {},
+    });
+    try {
+      assert.equal(ttyOpen.browserOpened, true);
+      assert.deepEqual(openedUrls, [ttyOpen.accessUrl]);
+    } finally {
+      await ttyOpen.stop();
+    }
+  } finally {
+    cleanupDir(root);
+  }
+});

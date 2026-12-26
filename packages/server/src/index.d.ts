@@ -75,6 +75,7 @@ export interface OpenZCodeServerOptions {
   host?: string;
   port?: number;
   workspace?: string;
+  configDir?: string;
   token?: string;
   noToken?: boolean;
   staticDir?: string | null;
@@ -121,14 +122,32 @@ export interface ParsedCliArgs {
   workspace: string;
   token?: string;
   noToken: boolean;
+  allowedWorkspaces?: string[] | "*";
+  allowRemote: boolean;
+  open: boolean;
   staticDir?: string;
   help: boolean;
 }
 
+export function buildBrowserOpenCommand(
+  rawUrl: string,
+  platform?: NodeJS.Platform
+): { cmd: string; args: string[] };
+export function openBrowser(
+  rawUrl: string,
+  options?: { execFileImpl?: (...args: unknown[]) => unknown; platform?: NodeJS.Platform }
+): Promise<{ cmd: string; args: string[] }>;
+
 export function parseArgs(argv?: string[]): ParsedCliArgs;
 export function startServerFromArgs(
   argv?: string[],
-  options?: { log?: (...args: unknown[]) => void; registerSignals?: boolean }
+  options?: {
+    log?: (...args: unknown[]) => void;
+    registerSignals?: boolean;
+    openBrowserImpl?: (url: string) => unknown | Promise<unknown>;
+    isTTY?: boolean;
+    env?: NodeJS.ProcessEnv;
+  }
 ): Promise<
   | { help: true }
   | {
@@ -136,6 +155,7 @@ export function startServerFromArgs(
       server: OpenZCodeServer;
       info: OpenZCodeServerAddress;
       accessUrl: string;
+      browserOpened: boolean;
       stop(): Promise<void>;
     }
 >;
