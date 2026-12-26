@@ -36,6 +36,8 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.classList.remove("theme-zai-dark", "theme-zai-light");
+    document.documentElement.classList.add(theme === "light" ? "theme-zai-light" : "theme-zai-dark");
   }, [theme]);
 
   useEffect(() => {
@@ -250,7 +252,6 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
   return (
     <ErrorBoundary>
       <div className="ade-shell">
-        <TopBar client={client} onPickWorkspace={() => void handlePickWorkspace()} />
         <div className="ade-body">
           <Sidebar client={client} width={sidebarWidth} />
           <div
@@ -265,6 +266,7 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
           />
 
           <main className="ade-center">
+            <TopBar client={client} onPickWorkspace={() => void handlePickWorkspace()} />
             <ConversationPane client={client} />
             <Composer client={client} />
           </main>

@@ -45,6 +45,8 @@ function readInitialTheme(): ThemeMode {
 function applyThemeToDom(theme: ThemeMode): void {
   if (typeof document !== "undefined" && document.documentElement) {
     document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.classList.remove("theme-zai-dark", "theme-zai-light");
+    document.documentElement.classList.add(theme === "light" ? "theme-zai-light" : "theme-zai-dark");
   }
   try {
     if (typeof localStorage !== "undefined") {

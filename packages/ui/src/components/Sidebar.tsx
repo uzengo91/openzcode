@@ -102,7 +102,12 @@ export const Sidebar: React.FC<SidebarProps> = ({ client, width }) => {
 
   return (
     <aside className="sidebar" style={{ width }}>
-      <button type="button" className="btn primary block" onClick={() => void handleNew()}>
+      <div className="sidebar-brand">
+        <span className="brand-mark">Z</span>
+        <span className="brand-title">OpenZCode</span>
+      </div>
+
+      <button type="button" className="btn primary block sidebar-new-btn" onClick={() => void handleNew()}>
         <IconPlus size={14} />
         <span>新建任务</span>
       </button>

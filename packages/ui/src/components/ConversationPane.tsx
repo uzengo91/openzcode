@@ -31,15 +31,16 @@ const ReasoningCard: React.FC<{ item: ProjectionItem }> = ({ item }) => {
   if (!text) return null;
   return (
     <div className="disclosure-card reasoning-card">
-      <button type="button" className="disclosure-head" onClick={() => setOpen((v) => !v)}>
+      <button type="button" className="disclosure-head reasoning-head" onClick={() => setOpen((v) => !v)}>
         {open ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
-        <span style={{ color: "var(--purple)", fontWeight: 600 }}>
-          思考过程{item.streaming ? "…" : ""}
+        <span className="reasoning-title">
+          {Boolean(item.streaming) ? "正在思考…" : "思考过程"}
         </span>
-        <span className="faint truncate">{text.slice(0, 80)}</span>
+        {Boolean(item.streaming) && <span className="status-dot starting" />}
+        {!open && <span className="faint truncate">{text.slice(0, 72)}</span>}
       </button>
       {open && (
-        <div className="disclosure-body">
+        <div className="reasoning-body-wrap">
           <div className="reasoning-body">{text}</div>
         </div>
       )}
@@ -129,8 +130,11 @@ const InteractionCard: React.FC<{
     const tool = String(interaction.tool || "tool");
     return (
       <div className="interaction-card permission">
-        <div className="interaction-title" style={{ color: "var(--yellow)" }}>
-          权限审批 · <code className="md-inline-code">{tool}</code>
+        <div className="interaction-title">
+          <span className="badge waiting">等待确认</span>
+          <span>
+            权限审批 · <code className="md-inline-code">{tool}</code>
+          </span>
         </div>
         <div className="interaction-detail">
           {JSON.stringify(interaction.input ?? {}, null, 2)}
@@ -192,8 +196,11 @@ const InteractionCard: React.FC<{
     const question = String(interaction.question || "");
     return (
       <div className="interaction-card question">
-        <div className="interaction-title" style={{ color: "var(--purple)" }}>
-          {header} — {question}
+        <div className="interaction-title">
+          <span className="badge waiting">等待回答</span>
+          <span>
+            {header} — {question}
+          </span>
         </div>
         <div className="question-options">
           {options.map((opt, idx) => {
@@ -278,8 +285,9 @@ const InteractionCard: React.FC<{
   const planText = typeof interaction.plan === "string" ? interaction.plan : "";
   return (
     <div className="interaction-card plan">
-      <div className="interaction-title" style={{ color: "var(--accent)" }}>
-        实施计划（ExitPlanMode）等待批准
+      <div className="interaction-title">
+        <span className="badge waiting">等待确认</span>
+        <span>实施计划（ExitPlanMode）等待批准</span>
       </div>
       <div className="interaction-detail" style={{ fontFamily: "var(--sans)", maxHeight: 300 }}>
         <MarkdownView content={planText} />
@@ -433,12 +441,12 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
           {items.length === 0 && !liveText && pendingInteractions.length === 0 ? (
             <div className="empty-hero">
               <div className="empty-hero-mark">Z</div>
-              <h1>OpenZCode ADE 工作台</h1>
-              <p>共享三栏编码工作台 · 统一 v2.0 投影协议 · 桌面端与浏览器无缝复用</p>
+              <h1>OpenZCode</h1>
+              <p>面向本地与远程工作区的 AI 编程工作台 · 桌面与浏览器共享同一内核</p>
               <div className="empty-hints">
-                <span className="badge">@file 引用工作区文件</span>
-                <span className="badge">/goal 启动自动校验长程目标</span>
-                <span className="badge">右侧 Files / Diff / Terminal / Preview</span>
+                <span className="hero-chip mono">@file 引用文件</span>
+                <span className="hero-chip mono">/goal 长程目标</span>
+                <span className="hero-chip">Files · Diff · Terminal · Preview</span>
               </div>
             </div>
           ) : (
@@ -447,12 +455,11 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
                 if (item.kind === "user") {
                   const text = typeof item.text === "string" ? item.text : "";
                   return (
-                    <article key={item.id} className="msg-card user">
-                      <div className="msg-head">
-                        <span className="msg-role">你</span>
-                      </div>
-                      <MarkdownView content={text} />
-                    </article>
+                    <div key={item.id} className="msg-row user">
+                      <article className="msg-card user">
+                        <MarkdownView content={text} />
+                      </article>
+                    </div>
                   );
                 }
 
@@ -481,24 +488,8 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
 
                   return (
                     <article key={item.id} className="msg-card assistant">
-                      <div className="msg-head">
-                        <span className="msg-role">OpenZCode</span>
-                        <div className="msg-actions">
-                          {cpId && (
-                            <button
-                              type="button"
-                              className="btn ghost sm"
-                              title="在 Diff / Checkpoint 面板查看回滚快照"
-                              onClick={() => setActiveSideTab("diff")}
-                            >
-                              <IconRotateCcw size={11} />
-                              <span>快照回滚</span>
-                            </button>
-                          )}
-                        </div>
-                      </div>
                       {parts.length > 0 ? (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        <div className="assistant-parts">
                           {parts.map((part, pIdx) => {
                             if (part.type === "text" && typeof part.text === "string" && part.text) {
                               return <MarkdownView key={pIdx} content={part.text} />;
@@ -529,6 +520,21 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
                       ) : typeof item.text === "string" && item.text ? (
                         <MarkdownView content={item.text} />
                       ) : null}
+                      {cpId && (
+                        <div className="msg-footer">
+                          <div className="msg-actions">
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              title="在 Diff / Checkpoint 面板查看回滚快照"
+                              onClick={() => setActiveSideTab("diff")}
+                            >
+                              <IconRotateCcw size={11} />
+                              <span>快照回滚</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </article>
                   );
                 }
@@ -572,9 +578,6 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
 
               {liveText && (
                 <article className="msg-card assistant">
-                  <div className="msg-head">
-                    <span className="msg-role">OpenZCode · 生成中</span>
-                  </div>
                   <MarkdownView content={liveText} />
                   <span className="stream-cursor" />
                 </article>

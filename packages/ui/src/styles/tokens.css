@@ -1,88 +1,328 @@
-:root,
-[data-theme="dark"] {
-  color-scheme: dark;
-  --bg: #0b0e14;
-  --bg-panel: #10141c;
-  --bg-elevated: #151b26;
-  --bg-hover: #1a2230;
-  --bg-active: #222c3f;
-  --bg-code: #080b10;
-  --bg-user: #132238;
-  --border-user: #1f3659;
-  --border: #1f2735;
-  --border-strong: #2d384c;
-  --text: #dce3ec;
-  --text-dim: #8b95a5;
-  --text-faint: #5a6475;
-  --accent: #3b82f6;
-  --accent-hover: #2f6fe0;
-  --accent-soft: rgba(59, 130, 246, 0.14);
-  --green: #34d399;
-  --green-soft: rgba(52, 211, 153, 0.14);
-  --red: #f87171;
-  --red-soft: rgba(248, 113, 113, 0.14);
-  --yellow: #fbbf24;
-  --yellow-soft: rgba(251, 191, 36, 0.14);
-  --purple: #a78bfa;
-  --purple-soft: rgba(167, 139, 250, 0.14);
-  --cyan: #22d3ee;
-  --diff-add-bg: rgba(52, 211, 153, 0.12);
-  --diff-add-gutter: rgba(52, 211, 153, 0.22);
-  --diff-del-bg: rgba(248, 113, 113, 0.12);
-  --diff-del-gutter: rgba(248, 113, 113, 0.22);
-  --diff-hunk-bg: rgba(59, 130, 246, 0.1);
-  --syn-keyword: #c084fc;
-  --syn-string: #6ee7b7;
-  --syn-comment: #627289;
-  --syn-number: #fbbf24;
-  --syn-type: #7dd3fc;
-  --syn-punct: #94a3b8;
-  --shadow-lg: 0 20px 56px rgba(0, 0, 0, 0.55);
-  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.42);
-  --overlay: rgba(4, 6, 10, 0.62);
-  --mono: "JetBrains Mono", "SF Mono", "Fira Code", Menlo, Consolas, monospace;
-  --sans: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Segoe UI", sans-serif;
+/*
+ * Design tokens aligned with ZCode v4.2 (zai-org/ZCode, Apache-2.0):
+ *   DESIGN.md & packages/ui/src/styles.css (.theme-zai-dark / .theme-zai-light)
+ * Uses calm neutral zinc/graphite layering, monochrome primary actions,
+ * semantic feedback surfaces, and the dedicated --ui-font-size scale.
+ */
+
+:root {
+  --ui-font-size: 14px;
+  --text-ui-settings-title: calc(var(--ui-font-size) + 10px);
+  --text-ui-xl: calc(var(--ui-font-size) + 4px);
+  --text-ui-lg: calc(var(--ui-font-size) + 2px);
+  --text-ui-base: var(--ui-font-size);
+  --text-ui-caption: calc(var(--ui-font-size) - 1px);
+  --text-ui-sm: calc(var(--ui-font-size) - 2px);
+  --text-ui-xs: calc(var(--ui-font-size) - 4px);
+
+  --sans:
+    ui-sans-serif, -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC",
+    "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+  --mono:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    "Courier New", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
+    "Noto Sans CJK SC", monospace;
+
+  --radius-frame: 6px;
+  --radius-card: 12px;
+  --radius-composer: 16px;
+  --radius-control: 6px;
+  --radius-pill: 999px;
 }
 
-[data-theme="light"] {
+:root,
+[data-theme="dark"],
+.theme-zai-dark {
+  color-scheme: dark;
+
+  /* ZCode v4.2 Zai Dark core tokens */
+  --shadow-composer-soft: 0 2px 8px rgb(0 0 0 / 28%), 0 8px 24px rgb(0 0 0 / 22%);
+  --shadow-status-panel: 0 4px 20px rgb(0 0 0 / 28%);
+  --color-background: #161616;
+  --color-background-alt: color-mix(in oklab, #2b2b2b 60%, transparent);
+  --color-background-win-alt: #2b2b2b;
+  --color-header: #202020;
+  --color-panel: #202020;
+  --color-sidebar: #161616;
+  --color-surface: rgba(255, 255, 255, 0.05);
+  --color-surface-hover: rgba(255, 255, 255, 0.1);
+  --color-user-message-bubble: rgba(255, 255, 255, 0.08);
+  --color-card: #2b2b2b;
+  --color-card-selected: #2b2b2b;
+  --color-card-border: rgba(255, 255, 255, 0.1);
+  --color-popover: #2b2b2b;
+  --color-popover-foreground: #f5f5f5;
+  --color-popover-header: #202020;
+  --color-popover-border: rgba(255, 255, 255, 0.1);
+  --color-menu: #2b2b2b;
+  --color-menu-hover: #363636;
+  --color-input: #2b2b2b;
+  --color-input-focused: #2b2b2b;
+  --color-input-border: rgba(255, 255, 255, 0.1);
+  --color-input-border-hover: rgba(255, 255, 255, 0.15);
+  --color-input-border-focused: rgba(255, 255, 255, 0.24);
+  --color-hover: rgba(255, 255, 255, 0.05);
+  --color-selected: rgba(255, 255, 255, 0.1);
+  --color-border: rgba(255, 255, 255, 0.1);
+  --color-border-hover: rgba(255, 255, 255, 0.18);
+  --color-brand: #ffffff;
+  --color-primary: #ffffff;
+  --color-primary-foreground: #000000;
+  --color-secondary: #363636;
+  --color-foreground: #f5f5f5;
+  --color-foreground-subtle: rgba(212, 212, 212, 0.65);
+  --color-foreground-subtlest: rgba(212, 212, 212, 0.38);
+  --color-remote-foreground-muted: #b3b3b3;
+  --color-foreground-inverse: #000000;
+  --color-resize-handle: #38bdf8;
+  --color-icon-blue: #80beff;
+  --color-icon-purple: #a888f2;
+  --color-accent: #001d3d;
+  --color-accent-foreground: #80beff;
+
+  --color-success: #46bf72;
+  --color-success-foreground: #000000;
+  --color-success-surface: rgba(70, 191, 114, 0.16);
+  --color-success-surface-foreground: #87d9a4;
+  --color-warning: #ff8a30;
+  --color-warning-foreground: #000000;
+  --color-warning-surface: rgba(255, 138, 48, 0.16);
+  --color-warning-surface-foreground: #ffa159;
+  --color-destructive: #ff5c5c;
+  --color-destructive-foreground: #ffffff;
+  --color-destructive-surface: rgba(255, 92, 92, 0.16);
+  --color-destructive-surface-foreground: #ff8585;
+  --color-idle-task: #7b5ce5;
+  --color-idle-task-surface: #160d38;
+  --color-progress-surface: rgba(70, 130, 240, 0.16);
+  --color-progress-surface-foreground: #93c5fd;
+  --color-interaction-confirmation-surface: rgba(70, 191, 114, 0.16);
+  --color-interaction-confirmation-foreground: #87d9a4;
+  --color-interaction-ask-surface: #001d3d;
+  --color-interaction-ask-foreground: #80beff;
+
+  --color-tab: #202020;
+  --color-tab-active: #161616;
+  --color-tab-border: rgba(255, 255, 255, 0.1);
+  --color-tag: #363636;
+  --color-toast: #2b2b2b;
+  --color-tooltip: #2b2b2b;
+  --color-tooltip-foreground: #f8f8f8;
+
+  --color-git-modified: #ff8a30;
+  --color-git-added: #46bf72;
+  --color-git-deleted: #ff5c5c;
+  --color-git-renamed: #4099ff;
+  --color-git-untracked: #46bf72;
+
+  --color-remote-ssh-surface: rgba(64, 153, 255, 0.16);
+  --color-remote-ssh-foreground: #8fc0ff;
+  --color-remote-ssh-border: rgba(64, 153, 255, 0.42);
+  --color-remote-wsl-surface: rgba(70, 191, 114, 0.16);
+  --color-remote-wsl-foreground: #87d9a4;
+  --color-remote-wsl-border: rgba(70, 191, 114, 0.42);
+  --color-remote-docker-surface: rgba(159, 132, 255, 0.16);
+  --color-remote-docker-foreground: #bfaaff;
+  --color-remote-docker-border: rgba(159, 132, 255, 0.42);
+
+  --color-terminal-bg: #161616;
+  --color-terminal-fg: #f5f5f5;
+  --color-terminal-border: rgba(255, 255, 255, 0.1);
+  --color-terminal-header: #202020;
+  --color-terminal-prompt: #46bf72;
+  --color-code-bg: #161616;
+  --color-markdown-inline-code: #363636;
+
+  /* Backward-compatible semantic aliases used across OpenZCode tabs/modals */
+  --bg: var(--color-background);
+  --bg-panel: var(--color-panel);
+  --bg-elevated: var(--color-surface);
+  --bg-hover: var(--color-surface-hover);
+  --bg-active: var(--color-selected);
+  --bg-code: var(--color-code-bg);
+  --bg-user: var(--color-user-message-bubble);
+  --border-user: var(--color-border);
+  --border: var(--color-border);
+  --border-strong: var(--color-border-hover);
+  --text: var(--color-foreground);
+  --text-dim: var(--color-remote-foreground-muted);
+  --text-faint: var(--color-foreground-subtlest);
+  --accent: var(--color-primary);
+  --accent-hover: #e5e5e5;
+  --accent-soft: var(--color-selected);
+  --link: #80beff;
+  --green: var(--color-success);
+  --green-soft: var(--color-success-surface);
+  --green-fg: var(--color-success-surface-foreground);
+  --red: var(--color-destructive);
+  --red-soft: var(--color-destructive-surface);
+  --red-fg: var(--color-destructive-surface-foreground);
+  --yellow: var(--color-warning);
+  --yellow-soft: var(--color-warning-surface);
+  --yellow-fg: var(--color-warning-surface-foreground);
+  --purple: var(--color-icon-purple);
+  --purple-soft: rgba(168, 136, 242, 0.16);
+  --cyan: #42c8c8;
+  --diff-add-bg: rgba(70, 191, 114, 0.14);
+  --diff-add-gutter: rgba(70, 191, 114, 0.24);
+  --diff-del-bg: rgba(255, 92, 92, 0.14);
+  --diff-del-gutter: rgba(255, 92, 92, 0.24);
+  --diff-hunk-bg: rgba(64, 153, 255, 0.12);
+  --syn-keyword: #a888f2;
+  --syn-string: #87d9a4;
+  --syn-comment: #747474;
+  --syn-number: #ffb26b;
+  --syn-type: #80beff;
+  --syn-punct: #adadad;
+  --shadow-lg: 0 20px 56px rgba(0, 0, 0, 0.52);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.36);
+  --overlay: rgba(0, 0, 0, 0.6);
+}
+
+[data-theme="light"],
+.theme-zai-light {
   color-scheme: light;
-  --bg: #f6f8fb;
-  --bg-panel: #ffffff;
-  --bg-elevated: #f1f4f9;
-  --bg-hover: #e9eef6;
-  --bg-active: #dfe7f4;
-  --bg-code: #f0f3f8;
-  --bg-user: #e6effe;
-  --border-user: #bdd4fb;
-  --border: #dde3ee;
-  --border-strong: #c5cedf;
-  --text: #1b2432;
-  --text-dim: #526075;
-  --text-faint: #8492a6;
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
-  --accent-soft: rgba(37, 99, 235, 0.11);
-  --green: #059669;
-  --green-soft: rgba(5, 150, 105, 0.12);
-  --red: #dc2626;
-  --red-soft: rgba(220, 38, 38, 0.11);
-  --yellow: #b45309;
-  --yellow-soft: rgba(217, 119, 6, 0.13);
-  --purple: #7c3aed;
-  --purple-soft: rgba(124, 58, 237, 0.11);
-  --cyan: #0891b2;
-  --diff-add-bg: rgba(16, 185, 129, 0.12);
-  --diff-add-gutter: rgba(16, 185, 129, 0.22);
-  --diff-del-bg: rgba(239, 68, 68, 0.12);
-  --diff-del-gutter: rgba(239, 68, 68, 0.22);
-  --diff-hunk-bg: rgba(37, 99, 235, 0.08);
+
+  /* ZCode v4.2 Zai Light core tokens */
+  --shadow-composer-soft: 0 1px 3px rgb(0 0 0 / 4%), 0 6px 18px rgb(0 0 0 / 4%);
+  --shadow-status-panel: 0 4px 20px rgb(0 0 0 / 8%);
+  --color-background: #f8f8f8;
+  --color-background-alt: color-mix(in oklab, #f8f8f8 70%, transparent);
+  --color-background-win-alt: #ececee;
+  --color-header: #ffffff;
+  --color-panel: #ffffff;
+  --color-sidebar: #f0f0f0;
+  --color-surface: rgba(13, 13, 13, 0.03);
+  --color-surface-hover: rgba(13, 13, 13, 0.05);
+  --color-user-message-bubble: rgba(13, 13, 13, 0.05);
+  --color-card: #ffffff;
+  --color-card-selected: #f5f5f5;
+  --color-card-border: rgba(13, 13, 13, 0.1);
+  --color-popover: #ffffff;
+  --color-popover-foreground: #171717;
+  --color-popover-header: #f8f8f8;
+  --color-popover-border: rgba(13, 13, 13, 0.1);
+  --color-menu: #ffffff;
+  --color-menu-hover: #f0f0f0;
+  --color-input: #ffffff;
+  --color-input-focused: #ffffff;
+  --color-input-border: rgba(13, 13, 13, 0.1);
+  --color-input-border-hover: rgba(13, 13, 13, 0.15);
+  --color-input-border-focused: rgba(13, 13, 13, 0.25);
+  --color-hover: rgba(13, 13, 13, 0.05);
+  --color-selected: rgba(13, 13, 13, 0.06);
+  --color-border: rgba(13, 13, 13, 0.1);
+  --color-border-hover: rgba(13, 13, 13, 0.18);
+  --color-brand: #000000;
+  --color-primary: #000000;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #e6e6e6;
+  --color-foreground: #171717;
+  --color-foreground-subtle: rgba(23, 23, 23, 0.7);
+  --color-foreground-subtlest: rgba(23, 23, 23, 0.42);
+  --color-remote-foreground-muted: #595959;
+  --color-foreground-inverse: #ffffff;
+  --color-resize-handle: #0ea5e9;
+  --color-icon-blue: #0066dd;
+  --color-icon-purple: #7c3aed;
+  --color-accent: #ebf4ff;
+  --color-accent-foreground: #0066dd;
+
+  --color-success: #1e8a3e;
+  --color-success-foreground: #ffffff;
+  --color-success-surface: #eaf7ee;
+  --color-success-surface-foreground: #166b32;
+  --color-warning: #e07b00;
+  --color-warning-foreground: #ffffff;
+  --color-warning-surface: rgba(224, 123, 0, 0.12);
+  --color-warning-surface-foreground: #914e00;
+  --color-destructive: #e03131;
+  --color-destructive-foreground: #ffffff;
+  --color-destructive-surface: rgba(224, 49, 49, 0.1);
+  --color-destructive-surface-foreground: #b42020;
+  --color-idle-task: #9e77ed;
+  --color-idle-task-surface: #f5f3ff;
+  --color-progress-surface: #eff6ff;
+  --color-progress-surface-foreground: #1d4ed8;
+  --color-interaction-confirmation-surface: #eaf7ee;
+  --color-interaction-confirmation-foreground: #166b32;
+  --color-interaction-ask-surface: #ebf4ff;
+  --color-interaction-ask-foreground: #0066dd;
+
+  --color-tab: #f0f0f0;
+  --color-tab-active: #ffffff;
+  --color-tab-border: rgba(13, 13, 13, 0.1);
+  --color-tag: #e6e6e6;
+  --color-toast: #ffffff;
+  --color-tooltip: #f0f0f0;
+  --color-tooltip-foreground: #0d0d0d;
+
+  --color-git-modified: #e07b00;
+  --color-git-added: #1e8a3e;
+  --color-git-deleted: #e03131;
+  --color-git-renamed: #0b7fff;
+  --color-git-untracked: #1e8a3e;
+
+  --color-remote-ssh-surface: #ebf4ff;
+  --color-remote-ssh-foreground: #0867ce;
+  --color-remote-ssh-border: #bad9ff;
+  --color-remote-wsl-surface: #eaf7ee;
+  --color-remote-wsl-foreground: #166b32;
+  --color-remote-wsl-border: #b7e0c2;
+  --color-remote-docker-surface: #f2efff;
+  --color-remote-docker-foreground: #6047b4;
+  --color-remote-docker-border: #d4caff;
+
+  --color-terminal-bg: #f8f8f8;
+  --color-terminal-fg: #171717;
+  --color-terminal-border: rgba(13, 13, 13, 0.1);
+  --color-terminal-header: #f0f0f0;
+  --color-terminal-prompt: #1e8a3e;
+  --color-code-bg: #f5f5f5;
+  --color-markdown-inline-code: #e6e6e6;
+
+  /* Backward-compatible semantic aliases */
+  --bg: var(--color-background);
+  --bg-panel: var(--color-panel);
+  --bg-elevated: var(--color-surface);
+  --bg-hover: var(--color-surface-hover);
+  --bg-active: var(--color-selected);
+  --bg-code: var(--color-code-bg);
+  --bg-user: var(--color-user-message-bubble);
+  --border-user: var(--color-border);
+  --border: var(--color-border);
+  --border-strong: var(--color-border-hover);
+  --text: var(--color-foreground);
+  --text-dim: var(--color-remote-foreground-muted);
+  --text-faint: var(--color-foreground-subtlest);
+  --accent: var(--color-primary);
+  --accent-hover: #262626;
+  --accent-soft: var(--color-selected);
+  --link: #0066dd;
+  --green: var(--color-success);
+  --green-soft: var(--color-success-surface);
+  --green-fg: var(--color-success-surface-foreground);
+  --red: var(--color-destructive);
+  --red-soft: var(--color-destructive-surface);
+  --red-fg: var(--color-destructive-surface-foreground);
+  --yellow: var(--color-warning);
+  --yellow-soft: var(--color-warning-surface);
+  --yellow-fg: var(--color-warning-surface-foreground);
+  --purple: var(--color-icon-purple);
+  --purple-soft: rgba(124, 58, 237, 0.1);
+  --cyan: #0aa7a7;
+  --diff-add-bg: rgba(30, 138, 62, 0.12);
+  --diff-add-gutter: rgba(30, 138, 62, 0.22);
+  --diff-del-bg: rgba(224, 49, 49, 0.12);
+  --diff-del-gutter: rgba(224, 49, 49, 0.22);
+  --diff-hunk-bg: rgba(11, 127, 255, 0.08);
   --syn-keyword: #7c3aed;
-  --syn-string: #047857;
+  --syn-string: #166b32;
   --syn-comment: #6b7280;
   --syn-number: #b45309;
-  --syn-type: #0369a1;
+  --syn-type: #0066dd;
   --syn-punct: #475569;
-  --shadow-lg: 0 18px 48px rgba(15, 23, 42, 0.16);
-  --shadow-md: 0 8px 20px rgba(15, 23, 42, 0.1);
-  --overlay: rgba(15, 23, 42, 0.36);
+  --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.14);
+  --shadow-md: 0 8px 20px rgba(0, 0, 0, 0.08);
+  --overlay: rgba(0, 0, 0, 0.34);
 }

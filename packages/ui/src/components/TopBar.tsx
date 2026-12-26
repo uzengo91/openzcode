@@ -90,11 +90,6 @@ export const TopBar: React.FC<TopBarProps> = ({ client, onPickWorkspace }) => {
   return (
     <header className="topbar">
       <div className="topbar-left">
-        <div className="brand">
-          <span className="brand-mark">Z</span>
-          <span>OpenZCode</span>
-        </div>
-
         <button
           type="button"
           className="workspace-pill"
@@ -102,7 +97,7 @@ export const TopBar: React.FC<TopBarProps> = ({ client, onPickWorkspace }) => {
           title={workspace ? `当前工作区: ${workspace}（点击切换）` : "切换工作区"}
         >
           <IconFolder size={13} />
-          <span className="mono">{shortWs}</span>
+          <span className="mono truncate">{shortWs}</span>
         </button>
 
         <span className="conn-indicator" title={engineStatus.message || engineStatus.state}>
