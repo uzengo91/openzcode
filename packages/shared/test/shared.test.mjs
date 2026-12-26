@@ -36,9 +36,23 @@ const {
   createEmptySnapshot,
   applyDeltaOps,
   applyProjectionFrame,
+  LOCAL_PLATFORM_METHODS,
+  LOCAL_PLATFORM_METHOD_LIST,
+  LOCAL_PLATFORM_METHOD_SET,
+  ENGINE_EXTENSION_METHODS,
+  ENGINE_EXTENSION_METHOD_SET,
+  REMOTE_CONTROL_METHODS,
+  REMOTE_CONTROL_METHOD_SET,
+  CHANNELS_CONTROL_METHODS,
+  CHANNELS_CONTROL_METHOD_SET,
+  APP_CONTROL_METHODS,
+  APP_CONTROL_METHOD_SET,
   PLATFORM_METHODS,
   PLATFORM_METHOD_LIST,
   PLATFORM_METHOD_SET,
+  isLocalPlatformMethod,
+  isRemoteControlMethod,
+  isChannelsControlMethod,
   isPlatformMethod,
 } = shared;
 
@@ -607,21 +621,143 @@ test("projection: applyProjectionFrame enforces logEpoch and seq strictly", () =
 
 /* ---------------- platform ---------------- */
 
-test("platform: PLATFORM_METHODS defines ADE IPlatformService contracts", () => {
-  assert.equal(PLATFORM_METHODS.FS_LIST, "fs/list");
-  assert.equal(PLATFORM_METHODS.FS_READ, "fs/read");
-  assert.equal(PLATFORM_METHODS.GIT_STATUS, "git/status");
-  assert.equal(PLATFORM_METHODS.GIT_DIFF, "git/diff");
-  assert.equal(PLATFORM_METHODS.TERMINAL_CREATE, "terminal/create");
-  assert.equal(PLATFORM_METHODS.TERMINAL_WRITE, "terminal/write");
-  assert.equal(PLATFORM_METHODS.TERMINAL_RESIZE, "terminal/resize");
-  assert.equal(PLATFORM_METHODS.TERMINAL_KILL, "terminal/kill");
-  assert.equal(PLATFORM_METHODS.TERMINAL_DATA, "terminal/data");
-  assert.equal(PLATFORM_METHODS.WORKSPACE_PICK, "workspace/pick");
-  assert.equal(PLATFORM_METHODS.APP_STATE, "app/state");
+test("platform: grouped RPC/event constants, disjoint routing sets, and predicates", () => {
+  assert.deepEqual(LOCAL_PLATFORM_METHODS, {
+    FS_LIST: "fs/list",
+    FS_READ: "fs/read",
+    GIT_STATUS: "git/status",
+    GIT_DIFF: "git/diff",
+    TERMINAL_CREATE: "terminal/create",
+    TERMINAL_WRITE: "terminal/write",
+    TERMINAL_RESIZE: "terminal/resize",
+    TERMINAL_KILL: "terminal/kill",
+    TERMINAL_LIST: "terminal/list",
+    TERMINAL_DATA: "terminal/data",
+    TERMINAL_EXIT: "terminal/exit",
+    WORKSPACE_PICK: "workspace/pick",
+    APP_STATE: "app/state",
+  });
+  assert.deepEqual(ENGINE_EXTENSION_METHODS, {
+    CHECKPOINT_LIST: "checkpoint/list",
+    CHECKPOINT_REWOUND: "checkpoint/rewound",
+    SANDBOX_STATUS: "sandbox/status",
+  });
+  assert.deepEqual(REMOTE_CONTROL_METHODS, {
+    REMOTE_LIST: "remote/list",
+    REMOTE_CONNECT: "remote/connect",
+    REMOTE_DISCONNECT: "remote/disconnect",
+  });
+  assert.deepEqual(CHANNELS_CONTROL_METHODS, {
+    CHANNELS_STATUS: "channels/status",
+    CHANNELS_PAIR: "channels/pair",
+  });
+  assert.deepEqual(APP_CONTROL_METHODS, {
+    APP_CHECK_UPDATE: "app/checkUpdate",
+  });
 
-  assert.equal(PLATFORM_METHOD_LIST.length, PLATFORM_METHOD_SET.size);
-  assert.equal(isPlatformMethod("fs/read"), true);
-  assert.equal(isPlatformMethod("terminal/create"), true);
-  assert.equal(isPlatformMethod("session/send"), false);
+  // Frozen objects & lists
+  for (const obj of [
+    LOCAL_PLATFORM_METHODS,
+    ENGINE_EXTENSION_METHODS,
+    REMOTE_CONTROL_METHODS,
+    CHANNELS_CONTROL_METHODS,
+    APP_CONTROL_METHODS,
+    PLATFORM_METHODS,
+    LOCAL_PLATFORM_METHOD_LIST,
+    PLATFORM_METHOD_LIST,
+  ]) {
+    assert.equal(Object.isFrozen(obj), true);
+  }
+
+  // Merged PLATFORM_METHODS covers every group cleanly without key/value collisions
+  assert.deepEqual(PLATFORM_METHODS, {
+    ...LOCAL_PLATFORM_METHODS,
+    ...ENGINE_EXTENSION_METHODS,
+    ...REMOTE_CONTROL_METHODS,
+    ...CHANNELS_CONTROL_METHODS,
+    ...APP_CONTROL_METHODS,
+  });
+
+  assert.equal(LOCAL_PLATFORM_METHOD_LIST.length, 13);
+  assert.equal(LOCAL_PLATFORM_METHOD_SET.size, 13);
+  assert.equal(ENGINE_EXTENSION_METHOD_SET.size, 3);
+  assert.equal(REMOTE_CONTROL_METHOD_SET.size, 3);
+  assert.equal(CHANNELS_CONTROL_METHOD_SET.size, 2);
+  assert.equal(APP_CONTROL_METHOD_SET.size, 1);
+  assert.equal(PLATFORM_METHOD_LIST.length, 22);
+  assert.equal(PLATFORM_METHOD_SET.size, 22);
+
+  // Pairwise disjointness across all routing groups to prevent misrouting
+  const groups = [
+    ["local", LOCAL_PLATFORM_METHOD_SET],
+    ["engine", ENGINE_EXTENSION_METHOD_SET],
+    ["remote", REMOTE_CONTROL_METHOD_SET],
+    ["channels", CHANNELS_CONTROL_METHOD_SET],
+    ["app", APP_CONTROL_METHOD_SET],
+  ];
+  for (let i = 0; i < groups.length; i += 1) {
+    const [nameA, setA] = groups[i];
+    for (const method of setA) {
+      assert.equal(PLATFORM_METHOD_SET.has(method), true);
+    }
+    for (let j = i + 1; j < groups.length; j += 1) {
+      const [nameB, setB] = groups[j];
+      for (const method of setA) {
+        assert.equal(
+          setB.has(method),
+          false,
+          `method "${method}" must not appear in both ${nameA} and ${nameB} sets`
+        );
+      }
+    }
+  }
+
+  // Explicit guard checks: non-local methods must never be routed to local platform handler
+  for (const method of [
+    "checkpoint/list",
+    "checkpoint/rewound",
+    "sandbox/status",
+    "remote/list",
+    "remote/connect",
+    "remote/disconnect",
+    "channels/status",
+    "channels/pair",
+    "app/checkUpdate",
+  ]) {
+    assert.equal(LOCAL_PLATFORM_METHOD_SET.has(method), false);
+    assert.equal(isLocalPlatformMethod(method), false);
+    assert.equal(isPlatformMethod(method), true);
+  }
+
+  // Predicate checks for every group and invalid inputs
+  for (const method of LOCAL_PLATFORM_METHOD_LIST) {
+    assert.equal(isLocalPlatformMethod(method), true);
+    assert.equal(isRemoteControlMethod(method), false);
+    assert.equal(isChannelsControlMethod(method), false);
+    assert.equal(isPlatformMethod(method), true);
+  }
+  for (const method of REMOTE_CONTROL_METHOD_SET) {
+    assert.equal(isRemoteControlMethod(method), true);
+    assert.equal(isLocalPlatformMethod(method), false);
+    assert.equal(isChannelsControlMethod(method), false);
+    assert.equal(isPlatformMethod(method), true);
+  }
+  for (const method of CHANNELS_CONTROL_METHOD_SET) {
+    assert.equal(isChannelsControlMethod(method), true);
+    assert.equal(isLocalPlatformMethod(method), false);
+    assert.equal(isRemoteControlMethod(method), false);
+    assert.equal(isPlatformMethod(method), true);
+  }
+  for (const method of ["checkpoint/list", "checkpoint/rewound", "sandbox/status", "app/checkUpdate"]) {
+    assert.equal(isLocalPlatformMethod(method), false);
+    assert.equal(isRemoteControlMethod(method), false);
+    assert.equal(isChannelsControlMethod(method), false);
+    assert.equal(isPlatformMethod(method), true);
+  }
+  for (const invalid of ["session/send", "", null, undefined, 42, {}]) {
+    assert.equal(isLocalPlatformMethod(invalid), false);
+    assert.equal(isRemoteControlMethod(invalid), false);
+    assert.equal(isChannelsControlMethod(invalid), false);
+    assert.equal(isPlatformMethod(invalid), false);
+  }
 });
