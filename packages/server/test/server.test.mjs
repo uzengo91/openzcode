@@ -1241,9 +1241,10 @@ child.on("exit", (code, signal) => {
       { mode: 0o755 }
     );
 
+    const posixRemoteUri = "ssh://alice@devbox/srv/remote-ws";
     const sshUri = `ssh://alice@devbox${remoteWs}`;
 
-    // Default allowRemote: false blocks remote/connect and direct ssh:// workspace access
+    // Default allowRemote: false blocks remote/connect and direct ssh:// workspace access (all OSes)
     const srvDisabled = createOpenZCodeServer({
       host: "127.0.0.1",
       port: 0,
@@ -1260,20 +1261,24 @@ child.on("exit", (code, signal) => {
 
       const connDisabled = await postJson(`${info.url}/api/rpc`, {
         method: "remote/connect",
-        params: { uri: sshUri, remoteCli: mockCli },
+        params: { uri: posixRemoteUri, remoteCli: mockCli },
       });
       assert.equal(connDisabled.status, 403);
       assert.equal(connDisabled.json.error.code, "REMOTE_DISABLED");
       assert.equal(connDisabled.json.error.rpcCode, -32003);
 
       const directDisabled = await postJson(`${info.url}/api/rpc`, {
-        workspace: sshUri,
+        workspace: posixRemoteUri,
         method: PLATFORM_METHODS.FS_LIST,
       });
       assert.equal(directDisabled.status, 403);
       assert.equal(directDisabled.json.error.code, "REMOTE_DISABLED");
     } finally {
       await srvDisabled.stop();
+    }
+
+    if (process.platform === "win32") {
+      return;
     }
 
     // allowRemote: true with mock ssh runs full connect -> list -> v2/command -> fs/read -> disconnect lifecycle

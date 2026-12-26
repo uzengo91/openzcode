@@ -24,7 +24,7 @@ const {
 } = host;
 
 function makeTempDir(prefix = "openzcode-remote-test-") {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
 function cleanupDir(dir) {
@@ -487,7 +487,10 @@ test("remote-scope: quotePosixArg and buildRemoteSpawnSpec produce pure argv arr
 // 2. RemoteRuntimeHandle over real executable mock ssh/wsl/docker scripts
 // ---------------------------------------------------------------------------
 
-test("RemoteRuntimeHandle: single initialize, v2/command, v2/projection & all notifications, shutdown via mock ssh/wsl/docker", async () => {
+test(
+  "RemoteRuntimeHandle: single initialize, v2/command, v2/projection & all notifications, shutdown via mock ssh/wsl/docker",
+  { skip: process.platform === "win32" ? "Mock ssh/wsl/docker scripts require POSIX /bin/sh" : false },
+  async () => {
   const root = makeTempDir();
   try {
     const ws = path.join(root, "remote workspace '1'");
@@ -582,7 +585,10 @@ test("RemoteRuntimeHandle: single initialize, v2/command, v2/projection & all no
 // 3. WorkspaceProcessPool mixing local + remote scopes with zero collision
 // ---------------------------------------------------------------------------
 
-test("WorkspaceProcessPool: routes local to RuntimeHandle and remote to RemoteRuntimeHandle without collision", async () => {
+test(
+  "WorkspaceProcessPool: routes local to RuntimeHandle and remote to RemoteRuntimeHandle without collision",
+  { skip: process.platform === "win32" ? "Mock ssh/wsl/docker scripts require POSIX /bin/sh" : false },
+  async () => {
   const root = makeTempDir();
   try {
     const ws = path.join(root, "shared-path");
@@ -649,7 +655,10 @@ test("WorkspaceProcessPool: routes local to RuntimeHandle and remote to RemoteRu
 // 4. Remote platform service: fs/list, fs/read, git/status, git/diff & traversal guards
 // ---------------------------------------------------------------------------
 
-test("createRemotePlatformService: fs/list, fs/read, git/status, git/diff, truncation & traversal guards via mock ssh/wsl/docker", async () => {
+test(
+  "createRemotePlatformService: fs/list, fs/read, git/status, git/diff, truncation & traversal guards via mock ssh/wsl/docker",
+  { skip: process.platform === "win32" ? "Mock ssh/wsl/docker scripts require POSIX /bin/sh" : false },
+  async () => {
   const root = makeTempDir();
   try {
     const ws = path.join(root, "repo with 'quote'");
@@ -762,7 +771,10 @@ test("createRemotePlatformService: fs/list, fs/read, git/status, git/diff, trunc
   }
 });
 
-test("RemoteRuntimeHandle: reconnects with exponential backoff on unexpected exit", async () => {
+test(
+  "RemoteRuntimeHandle: reconnects with exponential backoff on unexpected exit",
+  { skip: process.platform === "win32" ? "Mock ssh/wsl/docker scripts require POSIX /bin/sh" : false },
+  async () => {
   const root = makeTempDir();
   try {
     const ws = path.join(root, "ws-reconnect");

@@ -389,7 +389,12 @@ echo '{"deny":true,"reason":"危险命令被 hook 拦截"}'
   const appState = await request("computer/app_state", {}, 60000).catch((e) => ({ ok: false, output: e.message }));
   if (compStatus.platform === "darwin") {
     const hasRefs = /\[e\d+\]/.test(appState.output || "");
-    check("computer_app_state 返回可引用元素树(AX 或窗口降级)", appState.ok === true && hasRefs, String(appState.output || "").slice(0, 150));
+    const headlessEmpty = process.env.CI === "true" && /\(无可见窗口\)/.test(appState.output || "");
+    check(
+      headlessEmpty ? "computer_app_state 优雅降级(无头 macOS CI 无可见窗口)" : "computer_app_state 返回可引用元素树(AX 或窗口降级)",
+      appState.ok === true && (hasRefs || headlessEmpty),
+      String(appState.output || "").slice(0, 150)
+    );
   } else {
     check("computer_app_state 优雅降级(无 GUI 返回说明文字)", typeof appState.output === "string", String(appState.output || "").slice(0, 80));
   }

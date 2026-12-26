@@ -542,6 +542,9 @@ function createOpenZCodeServer(options = {}) {
       throw makeCodedError(`Workspace not found: ${key}`, "WORKSPACE_NOT_FOUND");
     }
     if (workspace !== undefined && workspace !== null && workspace !== "") {
+      if (typeof workspace === "string" && /^(ssh|wsl|docker):\/\//i.test(workspace.trim())) {
+        assertRemoteAllowed();
+      }
       const scope = normalizeScopeInput(workspace, defaultScope);
       return ensureWorkspaceRecord(scope);
     }
@@ -858,7 +861,12 @@ function createOpenZCodeServer(options = {}) {
         sendJson(res, 200, { ok: true, result });
       } catch (err) {
         const info = serializeError(err);
-        const httpStatus = err && typeof err.status === "number" ? err.status : 200;
+        const httpStatus =
+          err && typeof err.status === "number"
+            ? err.status
+            : info.rpcCode === -32600 || info.rpcCode === -32602
+              ? 400
+              : 200;
         sendJson(res, httpStatus, {
           ok: false,
           error: { code: info.code, message: info.message, rpcCode: info.rpcCode },

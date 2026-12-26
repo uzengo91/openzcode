@@ -55,11 +55,19 @@ function applyThemeToDom(theme: ThemeMode): void {
   }
 }
 
+function readInitialPaneWidths(): { sidebarWidth: number; sidePaneWidth: number } {
+  if (typeof window !== "undefined" && window.innerWidth > 0 && window.innerWidth <= 1180) {
+    return { sidebarWidth: 212, sidePaneWidth: 332 };
+  }
+  return { sidebarWidth: 256, sidePaneWidth: 440 };
+}
+
 let toastCounter = 0;
+const initialWidths = readInitialPaneWidths();
 
 export const useWorkbenchStore = create<WorkbenchState>((set) => ({
-  sidebarWidth: 256,
-  sidePaneWidth: 440,
+  sidebarWidth: initialWidths.sidebarWidth,
+  sidePaneWidth: initialWidths.sidePaneWidth,
   sidePaneOpen: true,
   activeSideTab: "files",
   openFileTabs: [],

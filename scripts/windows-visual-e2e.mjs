@@ -382,7 +382,7 @@ async function testWebAde() {
       await settingsBtn.click();
       await page.waitForTimeout(900);
     }
-    const modalVisible = (await page.locator(".modal, .modal-card").count()) > 0;
+    const modalVisible = (await page.locator(".modal-backdrop, .modal-dialog, .modal, .modal-card").count()) > 0;
     recordCheck("Web ADE Settings modal opens", modalVisible, modalVisible ? "visible" : "not found");
     await saveShot(page, "05-web-settings-modal.png", "Web ADE Settings modal (Providers, 4 modes, MCP, Skills, Sandbox)");
     await page.keyboard.press("Escape");
