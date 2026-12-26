@@ -16,6 +16,7 @@ const {
   quotePosixArg,
   buildRemoteExecSpec,
 } = require("./remote-scope");
+const { RemoteTerminalManager } = require("./remote-terminal");
 
 const execFileAsync = promisify(execFile);
 
@@ -70,8 +71,29 @@ function buildFsListScript(excludeNames, includeHidden) {
           if (idx > 0 && idx % 2 === 0) acc.push("-o");
           acc.push(item);
           return acc;
-        }, []).join(" ")} \\) -prune -o -print`
-      : "-print";
+        }, []).join(" ")} \\) -prune -o -print0`
+      : "-print0";
+
+  const itemScript =
+    'root="$1"; rroot="$2"; limit="$3"; shift 3; ' +
+    'count=0; ' +
+    'for p do ' +
+    '[ -e "$p" ] || continue; ' +
+    'if [ "$rroot" != "/" ]; then ' +
+    'if command -v realpath >/dev/null 2>&1; then ' +
+    'if ! rp=$(realpath "$p" 2>/dev/null; s=$?; printf x; exit "$s"); then continue; fi; ' +
+    'rp="${rp%x}"; rp="${rp%?}"; ' +
+    'case "$rp" in "$rroot"|"$rroot"/*) ;; *) continue ;; esac; ' +
+    'elif command -v readlink >/dev/null 2>&1; then ' +
+    'if ! rp=$(readlink -f "$p" 2>/dev/null; s=$?; printf x; exit "$s"); then continue; fi; ' +
+    'rp="${rp%x}"; rp="${rp%?}"; ' +
+    'case "$rp" in "$rroot"|"$rroot"/*) ;; *) continue ;; esac; ' +
+    'fi; fi; ' +
+    'if [ "$count" -ge "$limit" ]; then printf "T\\0%s\\0%s\\0" "1" ""; exit 255; fi; ' +
+    'if [ "$root" = "/" ]; then rel="${p#/}"; else rel="${p#"$root"/}"; fi; ' +
+    'if [ -d "$p" ]; then printf "D\\0%s\\0%s\\0" "0" "$rel"; count=$((count + 1)); ' +
+    'elif [ -f "$p" ]; then sz=$(wc -c < "$p" 2>/dev/null | tr -d "[:space:]"); [ -n "$sz" ] || sz=0; printf "F\\0%s\\0%s\\0" "$sz" "$rel"; count=$((count + 1)); ' +
+    'fi; done';
 
   return (
     'root="$1"; start="$2"; max_depth="$3"; limit="$4"; ' +
@@ -79,30 +101,16 @@ function buildFsListScript(excludeNames, includeHidden) {
     'if [ ! -d "$start" ]; then printf "OPENZCODE_ERR:ENOTDIR\\n"; exit 0; fi; ' +
     'rroot="$root"; ' +
     'if command -v realpath >/dev/null 2>&1; then ' +
-    'rroot=$(realpath "$root" 2>/dev/null) || rroot="$root"; ' +
-    'rstart=$(realpath "$start" 2>/dev/null) || rstart="$start"; ' +
+    'if ! rroot=$(realpath "$root" 2>/dev/null; s=$?; printf x; exit "$s"); then rroot="$root"; else rroot="${rroot%x}"; rroot="${rroot%?}"; fi; ' +
+    'if ! rstart=$(realpath "$start" 2>/dev/null; s=$?; printf x; exit "$s"); then rstart="$start"; else rstart="${rstart%x}"; rstart="${rstart%?}"; fi; ' +
     'if [ "$rroot" != "/" ]; then case "$rstart" in "$rroot"|"$rroot"/*) ;; *) printf "OPENZCODE_ERR:PATH_OUTSIDE_WORKSPACE\\n"; exit 0 ;; esac; fi; ' +
     'elif command -v readlink >/dev/null 2>&1; then ' +
-    'rroot=$(readlink -f "$root" 2>/dev/null) || rroot="$root"; ' +
-    'rstart=$(readlink -f "$start" 2>/dev/null) || rstart="$start"; ' +
+    'if ! rroot=$(readlink -f "$root" 2>/dev/null; s=$?; printf x; exit "$s"); then rroot="$root"; else rroot="${rroot%x}"; rroot="${rroot%?}"; fi; ' +
+    'if ! rstart=$(readlink -f "$start" 2>/dev/null; s=$?; printf x; exit "$s"); then rstart="$start"; else rstart="${rstart%x}"; rstart="${rstart%?}"; fi; ' +
     'if [ "$rroot" != "/" ]; then case "$rstart" in "$rroot"|"$rroot"/*) ;; *) printf "OPENZCODE_ERR:PATH_OUTSIDE_WORKSPACE\\n"; exit 0 ;; esac; fi; ' +
     'fi; ' +
-    'count=0; ' +
-    `find "$start" -mindepth 1 -maxdepth "$max_depth" ${pruneExpr} | while IFS= read -r p; do ` +
-    '[ -e "$p" ] || continue; ' +
-    'if [ "$rroot" != "/" ]; then ' +
-    'if command -v realpath >/dev/null 2>&1; then ' +
-    'rp=$(realpath "$p" 2>/dev/null) || continue; ' +
-    'case "$rp" in "$rroot"|"$rroot"/*) ;; *) continue ;; esac; ' +
-    'elif command -v readlink >/dev/null 2>&1; then ' +
-    'rp=$(readlink -f "$p" 2>/dev/null) || continue; ' +
-    'case "$rp" in "$rroot"|"$rroot"/*) ;; *) continue ;; esac; ' +
-    'fi; fi; ' +
-    'if [ "$count" -ge "$limit" ]; then printf "T\\0%s\\0%s\\0" "1" ""; break; fi; ' +
-    'if [ "$root" = "/" ]; then rel="${p#/}"; else rel="${p#"$root"/}"; fi; ' +
-    'if [ -d "$p" ]; then printf "D\\0%s\\0%s\\0" "0" "$rel"; count=$((count + 1)); ' +
-    'elif [ -f "$p" ]; then sz=$(wc -c < "$p" 2>/dev/null | tr -d "[:space:]"); [ -n "$sz" ] || sz=0; printf "F\\0%s\\0%s\\0" "$sz" "$rel"; count=$((count + 1)); ' +
-    'fi; done'
+    `find "$start" -mindepth 1 -maxdepth "$max_depth" ${pruneExpr} | ` +
+    `xargs -0 sh -c ${quotePosixArg(itemScript)} openzcode-fs-item "$root" "$rroot" "$limit" || true`
   );
 }
 
@@ -306,25 +314,40 @@ function throwRemoteMarkerError(code, relPath) {
   throw makeCodedError(`Remote filesystem error (${code}): ${relPath}`, code || "REMOTE_FS_ERROR");
 }
 
-function parseRemoteListOutput(buf, relPosix) {
+function parseRemoteListOutput(buf, relPosix, maxEntries = Infinity) {
   if (buf.subarray(0, REMOTE_ERR_PREFIX.length).toString("utf8") === REMOTE_ERR_PREFIX) {
     const code = buf.toString("utf8").trim().slice(REMOTE_ERR_PREFIX.length).trim();
     throwRemoteMarkerError(code, relPosix);
   }
-  const text = buf.toString("utf8");
-  const tokens = text.split("\0");
+  const tokens = [];
+  let offset = 0;
+  while (offset <= buf.length) {
+    const nulIdx = buf.indexOf(0, offset);
+    if (nulIdx === -1) {
+      if (offset < buf.length) {
+        tokens.push(buf.subarray(offset));
+      }
+      break;
+    }
+    tokens.push(buf.subarray(offset, nulIdx));
+    offset = nulIdx + 1;
+  }
   const entries = [];
   let truncated = false;
 
   for (let i = 0; i + 2 < tokens.length; i += 3) {
-    const kind = tokens[i];
-    const numStr = tokens[i + 1];
-    const entryRel = tokens[i + 2];
+    const kind = tokens[i].toString("utf8");
+    const numStr = tokens[i + 1].toString("utf8");
+    const entryRel = tokens[i + 2].toString("utf8");
     if (kind === "T") {
       truncated = true;
-      continue;
+      break;
     }
     if (!entryRel) continue;
+    if (entries.length >= maxEntries) {
+      truncated = true;
+      break;
+    }
     if (kind === "D") {
       entries.push({
         name: path.posix.basename(entryRel),
@@ -351,8 +374,9 @@ function parseRemoteListOutput(buf, relPosix) {
 }
 
 /**
- * Create a read-only remote ADE platform service (`fs/list`, `fs/read`, `git/status`, `git/diff`)
- * over SSH, WSL, or Docker using argv-only `execFile` invocations and `quotePosixArg` escaping.
+ * Create a remote ADE platform service (`fs/list`, `fs/read`, `git/status`, `git/diff`,
+ * and interactive `terminal/*` over pipe I/O) over SSH, WSL, or Docker using argv-only
+ * `execFile`/`spawn` invocations and `quotePosixArg` escaping.
  */
 function createRemotePlatformService({
   scope,
@@ -360,6 +384,11 @@ function createRemotePlatformService({
   wslBin,
   dockerBin,
   execFileImpl,
+  spawnImpl,
+  terminalManager,
+  defaultShell,
+  killGraceMs,
+  maxTerminals,
   excludeDirs = DEFAULT_EXCLUDE_DIRS,
   getAppState,
   timeoutMs = DEFAULT_REMOTE_TIMEOUT_MS,
@@ -372,6 +401,24 @@ function createRemotePlatformService({
   const defaultExcludes = Array.from(
     Array.isArray(excludeDirs) || excludeDirs instanceof Set ? excludeDirs : DEFAULT_EXCLUDE_DIRS
   );
+  let activeTerminalManager =
+    terminalManager && typeof terminalManager === "object" ? terminalManager : null;
+  const ownsTerminalManager = !activeTerminalManager;
+
+  function getTerminalManager() {
+    if (activeTerminalManager) return activeTerminalManager;
+    activeTerminalManager = new RemoteTerminalManager({
+      scope: parsedScope,
+      sshBin,
+      wslBin,
+      dockerBin,
+      spawnImpl,
+      defaultShell,
+      killGraceMs,
+      maxTerminals,
+    });
+    return activeTerminalManager;
+  }
 
   async function execRemote(remoteArgv, { encoding = "utf8", maxBuffer = 4 * 1024 * 1024, reqTimeoutMs } = {}) {
     const spec = buildRemoteExecSpec(parsedScope, remoteArgv, {
@@ -414,10 +461,10 @@ function createRemotePlatformService({
         ["sh", "-c", script, "openzcode-fs-list", rootPath, absPath, String(maxDepth), String(limit)],
         { encoding: "buffer", maxBuffer, reqTimeoutMs: params.timeoutMs }
       );
-      return parseRemoteListOutput(toBuffer(stdout), relPosix);
+      return parseRemoteListOutput(toBuffer(stdout), relPosix, limit);
     } catch (err) {
       if (err && err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" && err.stdout) {
-        const parsed = parseRemoteListOutput(toBuffer(err.stdout), relPosix);
+        const parsed = parseRemoteListOutput(toBuffer(err.stdout), relPosix, limit);
         return { ...parsed, truncated: true };
       }
       throw err;
@@ -572,17 +619,33 @@ function createRemotePlatformService({
           platform: "remote",
         };
       case PLATFORM_METHODS.WORKSPACE_PICK:
-      case PLATFORM_METHODS.TERMINAL_CREATE:
-      case PLATFORM_METHODS.TERMINAL_WRITE:
-      case PLATFORM_METHODS.TERMINAL_RESIZE:
-      case PLATFORM_METHODS.TERMINAL_KILL:
-      case PLATFORM_METHODS.TERMINAL_DATA:
-      case "terminal/list":
         throw makeCodedError(`Remote platform method not supported: ${method}`, "NOT_SUPPORTED");
+      case PLATFORM_METHODS.TERMINAL_CREATE:
+        return getTerminalManager().create(params);
+      case PLATFORM_METHODS.TERMINAL_WRITE:
+        return getTerminalManager().write(params);
+      case PLATFORM_METHODS.TERMINAL_RESIZE:
+        return getTerminalManager().resize(params);
+      case PLATFORM_METHODS.TERMINAL_KILL:
+        return getTerminalManager().kill(params);
+      case "terminal/list":
+        return {
+          terminals: getTerminalManager().list(),
+        };
+      case PLATFORM_METHODS.TERMINAL_DATA:
+        throw makeCodedError(`Platform method not implemented: ${method}`, "NOT_IMPLEMENTED");
       default:
         throw makeCodedError(`Unknown platform method: ${String(method)}`, "METHOD_NOT_FOUND", {
           rpcCode: -32601,
         });
+    }
+  }
+
+  async function dispose() {
+    if (ownsTerminalManager && activeTerminalManager) {
+      const tm = activeTerminalManager;
+      activeTerminalManager = null;
+      await tm.killAll();
     }
   }
 
@@ -594,7 +657,9 @@ function createRemotePlatformService({
     fsRead,
     gitStatus,
     gitDiff,
-    dispose: async () => {},
+    onTerminalData: (cb) => getTerminalManager().onData(cb),
+    onTerminalExit: (cb) => getTerminalManager().onExit(cb),
+    dispose,
   };
 }
 

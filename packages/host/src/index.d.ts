@@ -552,6 +552,71 @@ export class RemoteRuntimeHandle extends RuntimeHandle {
   constructor(options: RemoteRuntimeHandleOptions);
 }
 
+// remote/remote-terminal.js
+export type RemoteTerminalMode = "remote-pipe";
+
+export interface RemoteTerminalManagerOptions {
+  scope: string | WorkspaceScope;
+  sshBin?: string;
+  wslBin?: string;
+  dockerBin?: string;
+  spawnImpl?: SpawnFunction;
+  spawn?: SpawnFunction;
+  defaultShell?: string;
+  killGraceMs?: number;
+  maxTerminals?: number;
+}
+
+export interface RemoteTerminalCreateParams {
+  cwd?: string;
+  cols?: number;
+  rows?: number;
+  shell?: string;
+  env?: Record<string, string>;
+}
+
+export interface RemoteTerminalCreateResult {
+  terminalId: string;
+  pid: number | null;
+  cwd: string;
+  mode: RemoteTerminalMode;
+  cols: number;
+  rows: number;
+}
+
+export interface RemoteTerminalInfo {
+  terminalId: string;
+  pid: number | null;
+  cwd: string;
+  mode: RemoteTerminalMode;
+  cols: number;
+  rows: number;
+  createdAt: number;
+}
+
+export class RemoteTerminalManager {
+  readonly scope: RemoteScope;
+  readonly workspacePath: string;
+  readonly workspaceKey: string;
+  constructor(options: RemoteTerminalManagerOptions);
+  onData(cb: (event: TerminalDataEvent) => void): () => void;
+  onExit(cb: (event: TerminalExitEvent) => void): () => void;
+  create(params?: RemoteTerminalCreateParams): RemoteTerminalCreateResult;
+  write(params: Pick<TerminalWriteParams, "terminalId" | "data">): { ok: true; terminalId: string };
+  resize(params: Pick<TerminalResizeParams, "terminalId" | "cols" | "rows">): {
+    ok: true;
+    terminalId: string;
+    cols: number;
+    rows: number;
+    mode: RemoteTerminalMode;
+    resized: false;
+  };
+  kill(params: Pick<TerminalKillParams, "terminalId">): { ok: true; terminalId: string };
+  get(terminalId: string): RemoteTerminalInfo | undefined;
+  list(): RemoteTerminalInfo[];
+  killAll(): Promise<void>;
+}
+
 // remote/remote-platform.js
 export type ExecFileLike = (
   file: string,
@@ -566,6 +631,11 @@ export interface CreateRemotePlatformServiceOptions {
   wslBin?: string;
   dockerBin?: string;
   execFileImpl?: ExecFileLike;
+  spawnImpl?: SpawnFunction;
+  terminalManager?: RemoteTerminalManager | boolean;
+  defaultShell?: string;
+  killGraceMs?: number;
+  maxTerminals?: number;
   excludeDirs?: Iterable<string>;
   getAppState?: (params?: unknown) => Promise<unknown> | unknown;
   timeoutMs?: number;
@@ -579,10 +649,11 @@ export interface RemotePlatformService {
   fsRead(params: Omit<FsReadParams, "workspacePath">): Promise<FsReadResult>;
   gitStatus(params?: Omit<GitStatusParams, "workspacePath">): Promise<GitStatusResult>;
   gitDiff(params?: Omit<GitDiffParams, "workspacePath">): Promise<GitDiffResult>;
+  onTerminalData(cb: (event: TerminalDataEvent) => void): () => void;
+  onTerminalExit(cb: (event: TerminalExitEvent) => void): () => void;
   dispose(): Promise<void>;
 }
 
 export function createRemotePlatformService(
   options: CreateRemotePlatformServiceOptions
 ): RemotePlatformService;
-
