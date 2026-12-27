@@ -4,6 +4,7 @@ import type { OpenZCodeClient } from "../transport/client";
 import { usePlatformStore } from "../store/platform";
 import { useSessionStore } from "../store/session";
 import { useWorkbenchStore } from "../store/workbench";
+import { parseDataUrlImage, type ImageAttachmentPayload } from "../lib/commands";
 import type { AttachmentDraft, AutocompleteCandidate } from "../types";
 import { IconClose, IconPaperclip, IconTarget } from "./Icons";
 
@@ -170,17 +171,39 @@ export const Composer: React.FC<ComposerProps> = ({ client }) => {
     const rawTrimmed = draft.trim();
     if (!rawTrimmed && attachments.length === 0) return;
 
-    const attachmentSuffix = attachments.length
-      ? "\n\n" +
-        attachments
-          .map((a) =>
-            a.textContent
-              ? `<attachment name="${a.name}" bytes="${a.size}">\n${a.textContent}\n</attachment>`
-              : `[附件: ${a.name} (${a.mimeType}, ${Math.max(1, Math.round(a.size / 1024))} KB)]`
-          )
-          .join("\n")
-      : "";
-    const outbound = (rawTrimmed || "请查看附件内容") + attachmentSuffix;
+    const imagePayloads: ImageAttachmentPayload[] = [];
+    const fallbackLines: string[] = [];
+    let skippedImages = 0;
+
+    for (const a of attachments) {
+      if (a.textContent) {
+        fallbackLines.push(
+          `<attachment name="${a.name}" bytes="${a.size}">\n${a.textContent}\n</attachment>`
+        );
+      } else if (a.previewUrl) {
+        const parsed = parseDataUrlImage(a.previewUrl, a.name);
+        if (parsed && imagePayloads.length < 4) {
+          imagePayloads.push(parsed);
+        } else {
+          if (parsed && imagePayloads.length >= 4) skippedImages++;
+          fallbackLines.push(
+            `[附件: ${a.name} (${a.mimeType}, ${Math.max(1, Math.round(a.size / 1024))} KB)]`
+          );
+        }
+      } else {
+        fallbackLines.push(
+          `[附件: ${a.name} (${a.mimeType}, ${Math.max(1, Math.round(a.size / 1024))} KB)]`
+        );
+      }
+    }
+
+    if (skippedImages > 0) {
+      pushToast(`单条消息最多发送 4 张图片，其余 ${skippedImages} 张已改为文本引用`, "warn");
+    }
+
+    const attachmentSuffix = fallbackLines.length > 0 ? "\n\n" + fallbackLines.join("\n") : "";
+    const defaultCaption = imagePayloads.length > 0 ? "请查看附加图片" : "请查看附件内容";
+    const outbound = (rawTrimmed || defaultCaption) + attachmentSuffix;
 
     setDraft("");
     setAttachments([]);
@@ -237,7 +260,7 @@ export const Composer: React.FC<ComposerProps> = ({ client }) => {
     }
 
     try {
-      await sendText(client, outbound);
+      await sendText(client, outbound, imagePayloads);
       if (isRunning) pushToast("已加入排队", "info");
     } catch (err) {
       pushToast(`发送失败: ${err instanceof Error ? err.message : String(err)}`, "error");

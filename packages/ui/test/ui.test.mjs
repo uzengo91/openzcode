@@ -1211,4 +1211,43 @@ describe("Phase B: shortcuts & workbench/session/platform parity", () => {
     assert.equal(wb.getState().uiFontSize, 12);
     wb.getState().setUiFontSize(14);
   });
+
+  it("validates multimodal image attachments, loopback provider URLs, and Markdown export", () => {
+    const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const parsed = uiMod.parseDataUrlImage(`data:image/png;base64,${pngBase64}`, "dot.png");
+    assert.deepEqual(parsed, {
+      type: "image",
+      mime: "image/png",
+      data: pngBase64,
+      name: "dot.png",
+    });
+    assert.equal(uiMod.parseDataUrlImage("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", "x.svg"), null);
+    assert.equal(uiMod.parseDataUrlImage("data:image/png;base64,not-valid!@#", "bad.png"), null);
+    assert.equal(uiMod.isAllowedImageMime("image/webp"), true);
+    assert.equal(uiMod.isAllowedImageMime("image/svg+xml"), false);
+
+    const imgCmd = uiMod.buildSendTextCommand("s1", { text: "", attachments: [parsed] });
+    assert.equal(shared.validateCommandEnvelope(imgCmd).ok, true);
+    assert.equal(imgCmd.payload.attachments.length, 1);
+
+    assert.equal(uiMod.isLoopbackProviderUrl("http://127.0.0.1:11434/v1"), true);
+    assert.equal(uiMod.isLoopbackProviderUrl("http://localhost:1234/v1"), true);
+    assert.equal(uiMod.isLoopbackProviderUrl("http://[::1]:8080/v1"), true);
+    assert.equal(uiMod.isLoopbackProviderUrl("https://api.openai.com/v1"), false);
+    assert.equal(uiMod.isLoopbackProviderUrl("not-a-url"), false);
+
+    const md = uiMod.formatSessionAsMarkdown("Demo Chat", [
+      { kind: "user", text: "Check screenshot", parts: [{ type: "image", mime: "image/png", data: pngBase64 }] },
+      { kind: "reasoning", text: "Inspecting pixels" },
+      { kind: "tool_call", name: "read", status: "completed" },
+      { kind: "assistant", parts: [{ type: "text", text: "Looks good." }] },
+    ]);
+    assert.match(md, /# Demo Chat/);
+    assert.match(md, /## 用户/);
+    assert.match(md, /附加 1 张图片/);
+    assert.match(md, /<summary>思考过程<\/summary>/);
+    assert.match(md, /工具 `read` \(completed\)/);
+    assert.match(md, /Looks good\./);
+  });
 });
+

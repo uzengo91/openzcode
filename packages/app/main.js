@@ -34,11 +34,11 @@ const MISSING_UI_HTML = `<!doctype html>
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'" />
   <title>OpenZCode — UI Not Built</title>
   <style>
-    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0d1117; color: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-    .card { max-width: 520px; padding: 28px 32px; border: 1px solid #30363d; border-radius: 12px; background: #161b22; }
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #161616; color: #f5f5f5; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    .card { max-width: 520px; padding: 28px 32px; border: 1px solid rgba(255,255,255,0.1); border-radius: 12px; background: #202020; }
     h1 { margin: 0 0 12px; font-size: 20px; font-weight: 600; }
-    p { margin: 0 0 12px; line-height: 1.5; color: #8b949e; font-size: 14px; }
-    code { display: inline-block; padding: 2px 6px; border-radius: 6px; background: #0d1117; border: 1px solid #30363d; color: #58a6ff; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+    p { margin: 0 0 12px; line-height: 1.5; color: #b3b3b3; font-size: 14px; }
+    code { display: inline-block; padding: 2px 6px; border-radius: 6px; background: #161616; border: 1px solid rgba(255,255,255,0.1); color: #80beff; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
   </style>
 </head>
 <body>
@@ -69,7 +69,7 @@ function createWindow() {
     height,
     minWidth: Math.min(940, workArea.width),
     minHeight: Math.min(600, workArea.height),
-    backgroundColor: "#0d1117",
+    backgroundColor: "#161616",
     title: "OpenZCode",
     autoHideMenuBar: process.platform !== "darwin",
     titleBarStyle: "hiddenInset",

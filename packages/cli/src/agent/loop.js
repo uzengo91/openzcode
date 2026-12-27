@@ -208,9 +208,39 @@ function createPlanMode(runtimeStateOrGetter) {
   };
 }
 
+const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const MAX_ATTACHED_IMAGES = 4;
+const MAX_IMAGE_BASE64_LEN = Math.ceil((5 * 1024 * 1024 * 4) / 3);
+
+function sanitizeImageAttachments(rawAttachments) {
+  if (!Array.isArray(rawAttachments) || rawAttachments.length === 0) return [];
+  const out = [];
+  for (const att of rawAttachments) {
+    if (out.length >= MAX_ATTACHED_IMAGES) break;
+    if (!att || typeof att !== "object") continue;
+    const type = att.type || "image";
+    if (type !== "image") continue;
+    const mime = String(att.mime || att.mimeType || "").trim().toLowerCase();
+    if (!ALLOWED_IMAGE_MIMES.has(mime)) continue;
+    let data = typeof att.data === "string" ? att.data.trim() : "";
+    const dataUrlPrefix = data.match(/^data:(image\/[a-z0-9.+-]+);base64,/i);
+    if (dataUrlPrefix) data = data.slice(dataUrlPrefix[0].length);
+    if (!data || data.length > MAX_IMAGE_BASE64_LEN) continue;
+    if (!/^[A-Za-z0-9+/=\r\n]+$/.test(data)) continue;
+    out.push({
+      type: "image",
+      mime,
+      data: data.replace(/\s+/g, ""),
+      ...(typeof att.name === "string" && att.name.trim() ? { name: att.name.trim().slice(0, 120) } : {}),
+    });
+  }
+  return out;
+}
+
 async function runAgentTurn({
   session,
   userText,
+  attachments,
   provider,
   config = {},
   storage,
@@ -254,8 +284,13 @@ async function runAgentTurn({
     return { ok: false, aborted: true, error: "已停止" };
   }
 
-  // 1. persist user message + auto title
-  const userMsg = storage.appendMessage(sessionId, "user", [{ type: "text", text: userText }]);
+  // 1. persist user message (text + validated multimodal image parts) + auto title
+  const imageParts = sanitizeImageAttachments(attachments);
+  const userParts = [];
+  if (userText) userParts.push({ type: "text", text: userText });
+  for (const img of imageParts) userParts.push(img);
+  if (userParts.length === 0) userParts.push({ type: "text", text: "" });
+  const userMsg = storage.appendMessage(sessionId, "user", userParts);
   emit({ type: "message", message: userMsg });
   if (session.title === "新会话" && userText) {
     const title = userText.replace(/\s+/g, " ").trim().slice(0, 30) || "新会话";
@@ -609,6 +644,7 @@ async function runAgentTurn({
 
 module.exports = {
   runAgentTurn,
+  sanitizeImageAttachments,
   createPlanMode,
   createRuntimeState,
   needsApproval,

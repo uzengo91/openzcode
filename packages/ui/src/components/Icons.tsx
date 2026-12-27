@@ -159,3 +159,11 @@ export const IconMoreHorizontal: React.FC<IconProps> = ({ size, className }) => 
 export const IconCommand: React.FC<IconProps> = ({ size, className }) => (
   <svg {...base(size)} className={className}><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z" /></svg>
 );
+
+export const IconDownload: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size)} className={className}><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><path d="M7 10l5 5 5-5" /><path d="M12 15V3" /></svg>
+);
+
+export const IconSave: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size)} className={className}><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" /><path d="M17 21v-8H7v8" /><path d="M7 3v5h8" /></svg>
+);

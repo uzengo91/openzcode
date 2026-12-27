@@ -1,0 +1,43 @@
+name: Bug Report
+description: 报告 OpenZCode 的问题或异常行为
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！如果是安全漏洞，请勿在此提交，改用仓库 **Security Advisories** 私密上报。
+  - type: dropdown
+    id: surface
+    attributes:
+      label: 运行形态
+      options:
+        - Electron Desktop App
+        - Web Server (--web)
+        - CLI / TUI
+        - IM Channels (--channels)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简洁描述发生了什么以及预期行为
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 执行 ...
+        2. 点击 ...
+        3. 出现报错 ...
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: 环境信息（建议粘贴 `openzcode doctor` 输出，请勿包含 API Key/Token）
+      render: text

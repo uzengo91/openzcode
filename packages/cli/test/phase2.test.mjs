@@ -34,7 +34,7 @@ const {
 const { JsonStorage } = require("../src/storage/jsonstore");
 const { SqliteStorage } = require("../src/storage/sqlite");
 const { getTool, resolveInWorkspace } = require("../src/agent/tools");
-const { runAgentTurn } = require("../src/agent/loop");
+const { runAgentTurn, sanitizeImageAttachments } = require("../src/agent/loop");
 const commands = require("../src/commands");
 
 function makeTempDir(prefix = "openzcode-p2-") {
@@ -1152,4 +1152,49 @@ test("app-server exposes session/rename, session/archive, session/deleteArchived
     fs.rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test("sanitizeImageAttachments validates MIME allowlist, strips data URL prefix, caps at 4, and rejects SVG/bad base64", () => {
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const res = sanitizeImageAttachments([
+    { type: "image", mime: "image/png", data: `data:image/png;base64,${png}`, name: "one.png" },
+    { type: "image", mime: "image/svg+xml", data: "PHN2Zz48L3N2Zz4=", name: "xss.svg" },
+    { type: "image", mime: "image/jpeg", data: "bad!base64??", name: "corrupt.jpg" },
+    { type: "text", mime: "image/png", data: png },
+    { type: "image", mime: "image/webp", data: png, name: "two.webp" },
+    { type: "image", mime: "image/gif", data: png, name: "three.gif" },
+    { type: "image", mime: "image/jpeg", data: png, name: "four.jpg" },
+    { type: "image", mime: "image/png", data: png, name: "five-dropped.png" },
+  ]);
+  assert.equal(res.length, 4);
+  assert.deepEqual(res.map((x) => x.name), ["one.png", "two.webp", "three.gif", "four.jpg"]);
+  assert.equal(res[0].data, png);
+  assert.equal(res[0].mime, "image/png");
+});
+
+test("openzcode doctor --json reports structured environment diagnostics", () => {
+  const cfgDir = makeTempDir("oz-doc-cfg-");
+  const wsDir = makeTempDir("oz-doc-ws-");
+  const entry = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/index.js");
+  try {
+    const out = execFileSync(process.execPath, [entry, "doctor", "--json"], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        OPENZCODE_CONFIG_DIR: cfgDir,
+        OPENZCODE_WORKSPACE: wsDir,
+      },
+    });
+    const report = JSON.parse(out);
+    assert.equal(report.ok, true);
+    assert.equal(Array.isArray(report.checks), true);
+    const ids = new Set(report.checks.map((c) => c.id));
+    for (const req of ["node", "config_dir", "config_file", "providers", "storage", "git", "sandbox", "workspace"]) {
+      assert.equal(ids.has(req), true, `missing doctor check: ${req}`);
+    }
+  } finally {
+    fs.rmSync(cfgDir, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
 

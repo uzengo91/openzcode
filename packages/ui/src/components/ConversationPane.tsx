@@ -4,8 +4,21 @@ import type { PendingInteraction, ProjectionItem } from "../lib/shared";
 import { usePlatformStore } from "../store/platform";
 import { useSessionStore } from "../store/session";
 import { useWorkbenchStore } from "../store/workbench";
+import {
+  formatSessionAsMarkdown,
+  isAllowedImageMime,
+  isValidImageBase64,
+  type ImageAttachmentPayload,
+} from "../lib/commands";
 import { MarkdownView } from "./MarkdownView";
-import { IconChevronDown, IconChevronRight, IconCheck, IconCopy, IconRotateCcw } from "./Icons";
+import {
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconCopy,
+  IconDownload,
+  IconRotateCcw,
+} from "./Icons";
 
 interface ConversationPaneProps {
   client: OpenZCodeClient;
@@ -330,8 +343,10 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
   const snapshot = useSessionStore((s) => s.getCurrentSnapshot());
   const effectiveMode = useSessionStore((s) => s.getEffectiveMode());
   const config = useSessionStore((s) => s.config);
+  const sendText = useSessionStore((s) => s.sendText);
   const checkpoints = usePlatformStore((s) => s.checkpoints);
   const setActiveSideTab = useWorkbenchStore((s) => s.setActiveSideTab);
+  const openSettingsSection = useWorkbenchStore((s) => s.openSettingsSection);
   const pushToast = useWorkbenchStore((s) => s.pushToast);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [usageOpen, setUsageOpen] = useState(false);
@@ -346,6 +361,10 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
   const todos = snapshot?.todos ?? [];
   const todoDoneCount = todos.filter((t) => t.status === "completed").length;
   const lastError = snapshot?.lastError;
+  const isRunning =
+    snapshot?.phase === "running" ||
+    snapshot?.phase === "waiting_interaction" ||
+    snapshot?.phase === "compacting";
 
   const { toolItemsById, toolResultsByUseId } = useMemo(() => {
     const byId = new Map<string, ProjectionItem>();
@@ -400,6 +419,31 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
     return map;
   }, [checkpoints]);
 
+  const lastUserTurn = useMemo<{ text: string; images: ImageAttachmentPayload[] } | null>(() => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
+      if (item.kind !== "user") continue;
+      const text = typeof item.text === "string" ? item.text : "";
+      const parts = Array.isArray(item.parts) ? (item.parts as Array<Record<string, unknown>>) : [];
+      const images: ImageAttachmentPayload[] = [];
+      for (const p of parts) {
+        if (p?.type !== "image") continue;
+        const mime = typeof p.mime === "string" ? p.mime.toLowerCase() : "";
+        const data = typeof p.data === "string" ? p.data.replace(/\s+/g, "") : "";
+        if (isAllowedImageMime(mime) && isValidImageBase64(data)) {
+          images.push({
+            type: "image",
+            mime,
+            data,
+            ...(typeof p.name === "string" && p.name ? { name: p.name } : {}),
+          });
+        }
+      }
+      if (text.trim() || images.length > 0) return { text, images };
+    }
+    return null;
+  }, [items]);
+
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -409,9 +453,11 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
     }
   }, [items.length, liveText, pendingInteractions.length]);
 
+  const providers = config?.providers ?? [];
   const defaultProvider =
-    config?.providers?.find((p) => p.id === (snapshot?.providerId || config.defaultProviderId)) ??
-    config?.providers?.[0];
+    providers.find((p) => p.id === (snapshot?.providerId || config?.defaultProviderId)) ??
+    providers[0];
+  const hasProvider = Boolean(defaultProvider);
   const modelLabel = snapshot?.model || defaultProvider?.model || "未配置模型";
 
   const copyText = async (id: string, text: string) => {
@@ -421,6 +467,32 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
       setTimeout(() => setCopiedMsgId((cur) => (cur === id ? null : cur)), 1500);
     } catch {
       pushToast("复制失败，请手动选中文本", "warn");
+    }
+  };
+
+  const handleExportMarkdown = () => {
+    if (items.length === 0) return;
+    try {
+      const md = formatSessionAsMarkdown(
+        snapshot?.title || "OpenZCode 会话",
+        items as unknown as Array<Record<string, unknown>>
+      );
+      const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const safeName = (snapshot?.title || "session")
+        .replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 48) || "session";
+      a.href = url;
+      a.download = `${safeName}.md`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      pushToast(`已导出 ${safeName}.md`, "success");
+    } catch (err) {
+      pushToast(`导出失败: ${err instanceof Error ? err.message : String(err)}`, "error");
     }
   };
 
@@ -446,7 +518,30 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
           </span>
         </div>
         <div className="chat-header-right">
-          <span className="badge mono">{modelLabel}</span>
+          {hasProvider ? (
+            <span className="badge mono">{modelLabel}</span>
+          ) : (
+            <button
+              type="button"
+              className="badge mono chat-header-btn warning"
+              data-testid="configure-provider-chip"
+              title="点击前往设置配置模型服务"
+              onClick={() => openSettingsSection("providers")}
+            >
+              未配置模型 · 去配置
+            </button>
+          )}
+          {items.length > 0 && (
+            <button
+              type="button"
+              className="btn ghost sm chat-header-export"
+              title="导出当前会话为 Markdown"
+              onClick={handleExportMarkdown}
+            >
+              <IconDownload size={12} />
+              <span>导出</span>
+            </button>
+          )}
           {usage && usage.totalTokens > 0 && (
             <div className="usage-popover-wrap">
               <button
@@ -517,6 +612,16 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
               <div className="empty-hero-mark">Z</div>
               <h1>OpenZCode</h1>
               <p>面向本地与远程工作区的 AI 编程工作台 · 桌面与浏览器共享同一内核</p>
+              {!hasProvider && (
+                <button
+                  type="button"
+                  className="btn primary hero-cta-btn"
+                  data-testid="empty-configure-provider-btn"
+                  onClick={() => openSettingsSection("providers")}
+                >
+                  配置模型服务（支持 OpenAI / Anthropic / DeepSeek / Ollama）
+                </button>
+              )}
               <div className="empty-hints">
                 <span className="hero-chip mono">@file 引用文件</span>
                 <span className="hero-chip mono">/goal 长程目标</span>
@@ -528,10 +633,36 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
               {items.map((item) => {
                 if (item.kind === "user") {
                   const text = typeof item.text === "string" ? item.text : "";
+                  const parts = Array.isArray(item.parts)
+                    ? (item.parts as Array<Record<string, unknown>>)
+                    : [];
+                  const images = parts.filter((p) => {
+                    if (p?.type !== "image") return false;
+                    const mime = typeof p.mime === "string" ? p.mime.toLowerCase() : "";
+                    const data = typeof p.data === "string" ? p.data.replace(/\s+/g, "") : "";
+                    return isAllowedImageMime(mime) && isValidImageBase64(data);
+                  });
                   return (
                     <div key={item.id} className="msg-row user">
                       <article className="msg-card user">
-                        <MarkdownView content={text} />
+                        {images.length > 0 && (
+                          <div className="msg-image-grid">
+                            {images.map((img, iIdx) => {
+                              const mime = String(img.mime).toLowerCase();
+                              const cleanData = String(img.data).replace(/\s+/g, "");
+                              const alt = typeof img.name === "string" && img.name ? img.name : `附加图片 ${iIdx + 1}`;
+                              return (
+                                <img
+                                  key={iIdx}
+                                  src={`data:${mime};base64,${cleanData}`}
+                                  alt={alt}
+                                  className="msg-image-thumb"
+                                />
+                              );
+                            })}
+                          </div>
+                        )}
+                        {text && <MarkdownView content={text} />}
                       </article>
                     </div>
                   );
@@ -698,9 +829,25 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
 
               {lastError && (
                 <div className="turn-error-banner">
-                  {typeof lastError === "string"
-                    ? lastError
-                    : String((lastError as Record<string, unknown>).message || JSON.stringify(lastError))}
+                  <span className="turn-error-text">
+                    {typeof lastError === "string"
+                      ? lastError
+                      : String((lastError as Record<string, unknown>).message || JSON.stringify(lastError))}
+                  </span>
+                  {lastUserTurn && !isRunning && (
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => {
+                        void sendText(client, lastUserTurn.text, lastUserTurn.images).catch((err) =>
+                          pushToast(`重试失败: ${err instanceof Error ? err.message : String(err)}`, "error")
+                        );
+                      }}
+                    >
+                      <IconRotateCcw size={11} />
+                      <span>重试上一条</span>
+                    </button>
+                  )}
                 </div>
               )}
             </>

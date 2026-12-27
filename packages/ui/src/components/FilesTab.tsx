@@ -14,6 +14,7 @@ import {
   IconFolder,
   IconFolderPlus,
   IconRefresh,
+  IconSave,
   IconSearch,
   IconTrash,
 } from "./Icons";
@@ -209,6 +210,9 @@ export const FilesTab: React.FC<FilesTabProps> = ({ client }) => {
     | null
   >(null);
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
+  const [editingPath, setEditingPath] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+  const [savingFile, setSavingFile] = useState(false);
 
   useEffect(() => {
     if (!fileTree["."]) {
@@ -221,6 +225,13 @@ export const FilesTab: React.FC<FilesTabProps> = ({ client }) => {
       searchRef.current?.focus();
     }
   }, [fileSearchFocusTick]);
+
+  useEffect(() => {
+    if (editingPath && editingPath !== activeFilePath) {
+      setEditingPath(null);
+      setEditDraft("");
+    }
+  }, [activeFilePath, editingPath]);
 
   useEffect(() => {
     const q = searchQuery.trim();
@@ -276,6 +287,23 @@ export const FilesTab: React.FC<FilesTabProps> = ({ client }) => {
   };
 
   const activeFile = activeFilePath ? fileContents[activeFilePath] : null;
+  const isEditingActive = Boolean(activeFilePath && editingPath === activeFilePath);
+  const canEditActive = Boolean(activeFile && !activeFile.loading && !activeFile.error && !activeFile.isBinary && !activeFile.truncated);
+  const isDirty = Boolean(isEditingActive && activeFile && editDraft !== activeFile.content);
+
+  const handleSaveEdit = async () => {
+    if (!activeFilePath || !canEditActive || savingFile) return;
+    setSavingFile(true);
+    try {
+      await writeFile(client, activeFilePath, editDraft, true);
+      pushToast(`已保存 ${activeFilePath}`, "success");
+    } catch (err) {
+      pushToast(`保存失败: ${err instanceof Error ? err.message : String(err)}`, "error");
+    } finally {
+      setSavingFile(false);
+    }
+  };
+
   const language = activeFilePath ? guessLanguage(activeFilePath) : "";
   const lines = activeFile && !activeFile.isBinary ? activeFile.content.split("\n") : [];
 
@@ -432,7 +460,10 @@ export const FilesTab: React.FC<FilesTabProps> = ({ client }) => {
                   }}
                   title={filePath}
                 >
-                  <span className="truncate">{name}</span>
+                  <span className="truncate">
+                    {name}
+                    {filePath === activeFilePath && isDirty ? " ●" : ""}
+                  </span>
                   <button
                     type="button"
                     className="icon-btn"
@@ -470,31 +501,96 @@ export const FilesTab: React.FC<FilesTabProps> = ({ client }) => {
           <>
             {activeFile.truncated && (
               <div className="pane-notice">
-                文件较大（{formatBytes(activeFile.size)}），已截断显示前部内容
+                文件较大（{formatBytes(activeFile.size)}），已截断显示前部内容（只读）
               </div>
             )}
-            <div
-              className={`code-viewer-scroll ${wrapLines ? "wrap-lines" : ""}`}
-              style={{ fontSize: "var(--code-font-size, 12px)" }}
-            >
-              {lines.map((line, idx) => (
-                <div key={idx} className="code-line">
-                  <span className="code-line-num">{idx + 1}</span>
-                  <span className="code-line-text">
-                    {tokenizeCodeLine(line, language).map((tok, tIdx) =>
-                      tok.kind === "plain" ? (
-                        <React.Fragment key={tIdx}>{tok.value}</React.Fragment>
-                      ) : (
-                        <span key={tIdx} className={`tok-${tok.kind}`}>
-                          {tok.value}
-                        </span>
-                      )
-                    )}
-                    {line === "" ? " " : null}
-                  </span>
-                </div>
-              ))}
+            <div className="file-editor-bar">
+              <span className="mono faint truncate" style={{ flex: 1 }} title={activeFilePath}>
+                {activeFilePath}
+                {isDirty && <span style={{ color: "var(--yellow)", marginLeft: 6 }}>● 未保存</span>}
+              </span>
+              {canEditActive && !isEditingActive && (
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  data-testid="file-edit-toggle"
+                  onClick={() => {
+                    setEditingPath(activeFilePath);
+                    setEditDraft(activeFile.content);
+                  }}
+                >
+                  <IconEdit size={11} />
+                  <span>编辑</span>
+                </button>
+              )}
+              {isEditingActive && (
+                <>
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    data-testid="file-save-btn"
+                    disabled={!isDirty || savingFile}
+                    onClick={() => void handleSaveEdit()}
+                    title="保存 (Ctrl/Cmd+S)"
+                  >
+                    <IconSave size={11} />
+                    <span>{savingFile ? "保存中…" : "保存"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    onClick={() => {
+                      setEditingPath(null);
+                      setEditDraft("");
+                    }}
+                  >
+                    {isDirty ? "取消" : "预览"}
+                  </button>
+                </>
+              )}
             </div>
+            {isEditingActive ? (
+              <textarea
+                className="file-editor-textarea mono"
+                data-testid="file-editor-textarea"
+                style={{ fontSize: "var(--code-font-size, 12px)" }}
+                value={editDraft}
+                spellCheck={false}
+                onChange={(e) => setEditDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                    e.preventDefault();
+                    void handleSaveEdit();
+                  } else if (e.key === "Escape" && !isDirty) {
+                    setEditingPath(null);
+                    setEditDraft("");
+                  }
+                }}
+              />
+            ) : (
+              <div
+                className={`code-viewer-scroll ${wrapLines ? "wrap-lines" : ""}`}
+                style={{ fontSize: "var(--code-font-size, 12px)" }}
+              >
+                {lines.map((line, idx) => (
+                  <div key={idx} className="code-line">
+                    <span className="code-line-num">{idx + 1}</span>
+                    <span className="code-line-text">
+                      {tokenizeCodeLine(line, language).map((tok, tIdx) =>
+                        tok.kind === "plain" ? (
+                          <React.Fragment key={tIdx}>{tok.value}</React.Fragment>
+                        ) : (
+                          <span key={tIdx} className={`tok-${tok.kind}`}>
+                            {tok.value}
+                          </span>
+                        )
+                      )}
+                      {line === "" ? " " : null}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </>
         ) : (
           <div className="pane-empty">加载中…</div>

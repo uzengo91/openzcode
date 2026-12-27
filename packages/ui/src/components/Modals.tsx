@@ -13,6 +13,7 @@ import {
   sanitizeChannelStatus,
   type ClassifiedControlError,
 } from "../lib/controls";
+import { isLoopbackProviderUrl } from "../lib/commands";
 import type { OpenZCodeClient } from "../transport/client";
 import { usePlatformStore } from "../store/platform";
 import { useSessionStore } from "../store/session";
@@ -67,6 +68,25 @@ const PERM_MODES: Array<{ mode: Mode; desc: string }> = [
   { mode: "ask", desc: "bash / 写文件等高危操作前请求确认" },
   { mode: "auto", desc: "工作区内常规变更自主执行，高危操作需确认" },
   { mode: "full", desc: "完全访问，自动放行全部工具（谨慎）" },
+];
+
+const PROVIDER_PRESETS: Array<{
+  id: string;
+  label: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+  protocol: "openai" | "anthropic";
+  local?: boolean;
+}> = [
+  { id: "openai", label: "OpenAI", name: "openai", baseUrl: "https://api.openai.com/v1", model: "gpt-4.1", protocol: "openai" },
+  { id: "anthropic", label: "Anthropic", name: "anthropic", baseUrl: "https://api.anthropic.com/v1", model: "claude-sonnet-4-20250514", protocol: "anthropic" },
+  { id: "deepseek", label: "DeepSeek", name: "deepseek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat", protocol: "openai" },
+  { id: "zhipu-openai", label: "智谱 GLM (OpenAI)", name: "zhipu", baseUrl: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4.5", protocol: "openai" },
+  { id: "zhipu-anthropic", label: "智谱 GLM (Anthropic)", name: "zhipu-claude", baseUrl: "https://open.bigmodel.cn/api/anthropic", model: "glm-4.5", protocol: "anthropic" },
+  { id: "openrouter", label: "OpenRouter", name: "openrouter", baseUrl: "https://openrouter.ai/api/v1", model: "anthropic/claude-sonnet-4", protocol: "openai" },
+  { id: "ollama", label: "Ollama 本地", name: "ollama", baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:14b", protocol: "openai", local: true },
+  { id: "lmstudio", label: "LM Studio 本地", name: "lmstudio", baseUrl: "http://127.0.0.1:1234/v1", model: "local-model", protocol: "openai", local: true },
 ];
 
 interface SettingsNavItem {
@@ -232,8 +252,8 @@ const SettingsModal: React.FC<{ client: OpenZCodeClient; onClose: () => void }> 
       pushToast("Base URL 与模型必填", "warn");
       return;
     }
-    if (!editId && !pfApiKey.trim()) {
-      pushToast("请填写 API Key", "warn");
+    if (!editId && !pfApiKey.trim() && !isLoopbackProviderUrl(pfBaseUrl)) {
+      pushToast("云端服务请填写 API Key（本地 Ollama/LM Studio 可留空）", "warn");
       return;
     }
     const payload: Record<string, unknown> = {
@@ -447,6 +467,28 @@ const SettingsModal: React.FC<{ client: OpenZCodeClient; onClose: () => void }> 
                 <div style={{ fontWeight: 600, fontSize: 12 }}>
                   {editId ? `编辑 Provider: ${pfName}` : "添加 Provider"}
                 </div>
+                {!editId && (
+                  <div className="provider-presets" aria-label="快捷预设">
+                    <span className="faint" style={{ fontSize: 11 }}>快捷预设:</span>
+                    {PROVIDER_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`provider-preset-chip ${pfBaseUrl === preset.baseUrl ? "active" : ""}`}
+                        onClick={() => {
+                          setPfName(preset.name);
+                          setPfBaseUrl(preset.baseUrl);
+                          setPfModel(preset.model);
+                          setPfProtocol(preset.protocol);
+                          if (providers.length === 0) setPfDefault(true);
+                          setTestMsg(null);
+                        }}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <div className="form-grid">
                   <label>
                     名称
@@ -466,7 +508,13 @@ const SettingsModal: React.FC<{ client: OpenZCodeClient; onClose: () => void }> 
                       type="password"
                       value={pfApiKey}
                       onChange={(e) => setPfApiKey(e.target.value)}
-                      placeholder={editId ? "留空保持已保存密钥不变" : "sk-…"}
+                      placeholder={
+                        editId
+                          ? "留空保持已保存密钥不变"
+                          : isLoopbackProviderUrl(pfBaseUrl)
+                            ? "本地服务（Ollama / LM Studio）可留空"
+                            : "sk-…"
+                      }
                     />
                   </label>
                   <label>

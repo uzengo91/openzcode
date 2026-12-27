@@ -20,6 +20,7 @@ import {
   buildSwitchModeCommand,
   normalizeClientEffort,
   normalizeClientMode,
+  type ImageAttachmentPayload,
 } from "../lib/commands";
 import { parseProjectionTopic } from "../lib/controls";
 import type { OpenZCodeClient } from "../transport/client";
@@ -85,7 +86,11 @@ export interface SessionState {
   deleteSession: (client: OpenZCodeClient, sessionId: string) => Promise<void>;
   fetchInputHistory: (client: OpenZCodeClient, sessionId?: string | null) => Promise<string[]>;
   fetchUsageStats: (client: OpenZCodeClient, days?: number) => Promise<import("../types").UsageStatsResult | null>;
-  sendText: (client: OpenZCodeClient, text: string) => Promise<void>;
+  sendText: (
+    client: OpenZCodeClient,
+    text: string,
+    attachments?: ImageAttachmentPayload[]
+  ) => Promise<void>;
   stopTurn: (client: OpenZCodeClient) => Promise<void>;
   switchMode: (client: OpenZCodeClient, mode: Mode, syncGlobal?: boolean) => Promise<void>;
   setEffort: (client: OpenZCodeClient, effort: Effort) => Promise<void>;
@@ -456,9 +461,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     await get().refreshSessions(client);
   },
 
-  sendText: async (client, text) => {
+  sendText: async (client, text, attachments) => {
     const trimmed = text.trim();
-    if (!trimmed) return;
+    const validAttachments = Array.isArray(attachments) ? attachments.slice(0, 4) : [];
+    if (!trimmed && validAttachments.length === 0) return;
     let sessionId = get().currentSessionId;
     if (!sessionId) {
       const created = await get().createSession(client);
@@ -483,6 +489,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       text: prompt,
       mode: get().getEffectiveMode(),
       effort: get().getEffectiveEffort(),
+      ...(validAttachments.length > 0 ? { attachments: validAttachments } : {}),
     });
     const ack = await client.invoke("v2/command", env as unknown as Record<string, unknown>);
     assertAckOk(ack, "发送消息");

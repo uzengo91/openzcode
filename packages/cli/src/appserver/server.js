@@ -475,7 +475,7 @@ function runAppServer({ allowCrossWorkspace = false } = {}) {
         force: force !== false,
       });
     },
-    runTurn: async ({ session, userText, provider, config, runtimeState, signal, markStarted }) => {
+    runTurn: async ({ session, userText, attachments, provider, config, runtimeState, signal, markStarted }) => {
       const wsCtx = getWorkspaceContext(session.workspace);
       await wsCtx.ready;
       markStarted && markStarted();
@@ -493,6 +493,7 @@ function runAppServer({ allowCrossWorkspace = false } = {}) {
       return runAgentTurn({
         session,
         userText,
+        attachments,
         provider,
         config,
         storage,

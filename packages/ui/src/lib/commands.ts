@@ -205,14 +205,129 @@ export function buildResolveInteractionCommand(
   });
 }
 
+export interface ImageAttachmentPayload {
+  type: "image";
+  name?: string;
+  mime: string;
+  data: string;
+}
+
+const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const BASE64_PATTERN = /^[A-Za-z0-9+/=]+$/;
+
+export function isAllowedImageMime(mime: string): boolean {
+  return ALLOWED_IMAGE_MIMES.has(String(mime || "").trim().toLowerCase());
+}
+
+export function isValidImageBase64(data: string): boolean {
+  const clean = String(data || "").replace(/\s+/g, "");
+  return clean.length > 0 && BASE64_PATTERN.test(clean);
+}
+
+/**
+ * Parse a `data:image/<mime>;base64,<payload>` URL into a validated multimodal image attachment.
+ * Rejects SVG/HTML and invalid base64 payloads.
+ */
+export function parseDataUrlImage(dataUrl: string, name?: string): ImageAttachmentPayload | null {
+  if (typeof dataUrl !== "string") return null;
+  const match = dataUrl.trim().match(/^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) return null;
+  const mime = match[1].toLowerCase();
+  if (!ALLOWED_IMAGE_MIMES.has(mime)) return null;
+  const data = match[2].replace(/\s+/g, "");
+  if (!data || !BASE64_PATTERN.test(data)) return null;
+  return {
+    type: "image",
+    mime,
+    data,
+    ...(name && name.trim() ? { name: name.trim().slice(0, 120) } : {}),
+  };
+}
+
+/**
+ * Returns true when a provider base URL targets a local loopback service (e.g. Ollama / LM Studio)
+ * where API keys are optional.
+ */
+export function isLoopbackProviderUrl(url: string): boolean {
+  try {
+    const parsed = new URL(String(url || "").trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Render a conversation snapshot's items into a portable Markdown transcript.
+ */
+export function formatSessionAsMarkdown(
+  title: string,
+  items: Array<Record<string, unknown>>
+): string {
+  const lines: string[] = [`# ${String(title || "OpenZCode 会话").trim()}`, ""];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const kind = String(item.kind || "");
+    if (kind === "user") {
+      const text = typeof item.text === "string" ? item.text.trim() : "";
+      const parts = Array.isArray(item.parts) ? (item.parts as Array<Record<string, unknown>>) : [];
+      const imgCount = parts.filter((p) => p?.type === "image").length;
+      lines.push("## 用户", "");
+      if (text) lines.push(text);
+      if (imgCount > 0) lines.push(`${text ? "\n" : ""}_[附加 ${imgCount} 张图片]_`);
+      lines.push("");
+    } else if (kind === "assistant") {
+      const parts = Array.isArray(item.parts) ? (item.parts as Array<Record<string, unknown>>) : [];
+      let body = "";
+      if (parts.length > 0) {
+        body = parts
+          .filter((p) => p?.type === "text" && typeof p.text === "string")
+          .map((p) => String(p.text).trim())
+          .filter(Boolean)
+          .join("\n\n");
+      } else if (typeof item.text === "string") {
+        body = item.text.trim();
+      }
+      if (body) {
+        lines.push("## 助手", "", body, "");
+      }
+    } else if (kind === "reasoning") {
+      const text = typeof item.text === "string" ? item.text.trim() : "";
+      if (text) {
+        lines.push("<details><summary>思考过程</summary>", "", text, "", "</details>", "");
+      }
+    } else if (kind === "tool_call") {
+      const name = String(item.name || "tool");
+      const status = String(item.status || "completed");
+      lines.push(`> 工具 \`${name}\` (${status})`, "");
+    }
+  }
+  return lines.join("\n").trimEnd() + "\n";
+}
+
 export function buildSendTextCommand(
   sessionId: string,
-  input: { text: string; mode?: LegacyMode; effort?: Effort },
+  input: {
+    text: string;
+    mode?: LegacyMode;
+    effort?: Effort;
+    attachments?: ImageAttachmentPayload[];
+  },
   clientId = DEFAULT_CLIENT_ID
 ): CommandEnvelope<"sendText"> {
-  const payload: { text: string; mode?: Mode; effort?: Effort } = { text: input.text };
+  const payload: {
+    text: string;
+    mode?: Mode;
+    effort?: Effort;
+    attachments?: ImageAttachmentPayload[];
+  } = { text: input.text };
   if (input.mode) payload.mode = normalizeClientMode(input.mode);
   if (input.effort) payload.effort = normalizeClientEffort(input.effort);
+  if (Array.isArray(input.attachments) && input.attachments.length > 0) {
+    payload.attachments = input.attachments;
+  }
   return createCommandEnvelope({
     clientId,
     sessionId,

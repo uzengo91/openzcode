@@ -905,22 +905,6 @@
   padding: 2px 4px;
   color: var(--color-foreground);
 }
-@media (max-width: 1120px) {
-  .composer-area {
-    padding: 6px 14px 12px;
-  }
-  .composer-tb-group {
-    gap: 2px;
-  }
-  .tb-select {
-    max-width: 88px;
-    padding: 3px 3px;
-    font-size: var(--text-ui-xs);
-  }
-  .composer-toolbar .btn.sm {
-    padding: 3px 7px;
-  }
-}
 .composer-textarea::placeholder {
   color: var(--color-foreground-subtlest);
 }
@@ -955,6 +939,28 @@
   background: var(--color-hover);
   color: var(--color-foreground);
   border-color: var(--color-border);
+}
+@media (max-width: 1120px) {
+  .composer-area {
+    padding: 6px 12px 10px;
+  }
+  .composer-toolbar {
+    flex-wrap: nowrap;
+    gap: 4px;
+  }
+  .composer-tb-group {
+    flex-wrap: nowrap;
+    gap: 2px;
+  }
+  .tb-select {
+    max-width: 82px;
+    padding: 2px 3px;
+    font-size: var(--text-ui-xs);
+  }
+  .composer-toolbar .btn.sm {
+    padding: 3px 6px;
+    font-size: var(--text-ui-xs);
+  }
 }
 
 .goal-drawer {
@@ -2411,3 +2417,113 @@
   flex-direction: column;
   gap: 5px;
 }
+
+/* Multimodal user images */
+.msg-image-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.msg-image-thumb {
+  max-width: 240px;
+  max-height: 180px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border);
+  object-fit: cover;
+  background: var(--color-surface);
+}
+
+/* Chat header action buttons & onboarding CTA */
+.chat-header-btn {
+  cursor: pointer;
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+  color: var(--color-foreground);
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.chat-header-btn.warning {
+  border-color: color-mix(in srgb, var(--color-warning, #e5a00d) 45%, transparent);
+  background: color-mix(in srgb, var(--color-warning, #e5a00d) 12%, transparent);
+  color: var(--color-warning, #f0b429);
+}
+.chat-header-btn:hover {
+  background: var(--color-hover);
+}
+.chat-header-export {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.hero-cta-btn {
+  margin-top: 4px;
+  padding: 8px 16px;
+  font-size: var(--text-ui-sm);
+}
+
+/* Error banner with inline retry button */
+.turn-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.turn-error-text {
+  flex: 1;
+  min-width: 160px;
+}
+
+/* In-pane file editor */
+.file-editor-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-header);
+  font-size: var(--text-ui-xs);
+  flex: none;
+}
+.file-editor-textarea {
+  flex: 1;
+  min-height: 160px;
+  width: 100%;
+  resize: none;
+  border: none;
+  outline: none;
+  padding: 10px 12px;
+  background: var(--color-panel);
+  color: var(--color-foreground);
+  line-height: 1.55;
+  tab-size: 2;
+}
+
+/* One-click Provider preset chips */
+.provider-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 8px;
+}
+.provider-preset-chip {
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+  color: var(--color-remote-foreground-muted);
+  font-size: var(--text-ui-xs);
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+.provider-preset-chip:hover {
+  background: var(--color-hover);
+  color: var(--color-foreground);
+}
+.provider-preset-chip.active {
+  border-color: var(--color-primary);
+  color: var(--color-foreground);
+  background: color-mix(in srgb, var(--color-primary) 14%, transparent);
+}
+

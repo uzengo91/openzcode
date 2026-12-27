@@ -28,6 +28,8 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
   const sidePaneWidth = useWorkbenchStore((s) => s.sidePaneWidth);
   const sidePaneOpen = useWorkbenchStore((s) => s.sidePaneOpen);
   const theme = useWorkbenchStore((s) => s.theme);
+  const themePreference = useWorkbenchStore((s) => s.themePreference);
+  const setThemePreference = useWorkbenchStore((s) => s.setThemePreference);
   const uiFontSize = useWorkbenchStore((s) => s.uiFontSize);
   const codeFontSize = useWorkbenchStore((s) => s.codeFontSize);
   const setSidebarWidth = useWorkbenchStore((s) => s.setSidebarWidth);
@@ -42,6 +44,24 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
     document.documentElement.classList.remove("theme-zai-dark", "theme-zai-light");
     document.documentElement.classList.add(theme === "light" ? "theme-zai-light" : "theme-zai-dark");
   }, [theme]);
+
+  useEffect(() => {
+    if (themePreference !== "system" || typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const onChange = () => {
+      if (useWorkbenchStore.getState().themePreference === "system") {
+        setThemePreference("system");
+      }
+    };
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    mq.addListener?.(onChange);
+    return () => mq.removeListener?.(onChange);
+  }, [themePreference, setThemePreference]);
 
   useEffect(() => {
     applyAppearanceToDom(uiFontSize, codeFontSize);

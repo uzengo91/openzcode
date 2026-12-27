@@ -129,7 +129,8 @@ function usage() {
   openzcode provider remove <name|id>
   openzcode provider test [name|id]
 
-其他配置:
+其他配置与诊断:
+  openzcode doctor [--json] [--network]   环境与配置诊断
   openzcode config get
   openzcode config set permissionMode=ask|yolo maxIterations=40
 
@@ -440,6 +441,18 @@ async function cmdMarketplace(args) {
   } catch (e) { console.error(`✗ ${e.message}`); process.exit(1); }
 }
 
+async function cmdDoctor(args) {
+  const flags = parseFlags(args);
+  const { runDoctorChecks, formatDoctorReport } = require("./doctor");
+  const report = await runDoctorChecks({ network: Boolean(flags.network) });
+  if (flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(formatDoctorReport(report));
+  }
+  if (!report.ok) process.exit(1);
+}
+
 async function main() {
   const argv = process.argv.slice(2);
 
@@ -464,6 +477,7 @@ async function main() {
     return;
   }
 
+  if (argv[0] === "doctor") { await cmdDoctor(argv.slice(1)); return; }
   if (argv[0] === "provider") { await cmdProvider(argv.slice(1)); return; }
   if (argv[0] === "config") { cmdConfig(argv.slice(1)); return; }
   if (argv[0] === "mcp") { await cmdMcp(argv.slice(1)); return; }
