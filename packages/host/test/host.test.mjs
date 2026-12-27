@@ -1389,6 +1389,8 @@ test("gitBranches/gitCheckout/gitStage/gitUnstage/gitCommit/gitLog handle unborn
 
   try {
     git("init", "-b", "main");
+    git("config", "user.name", "OpenZCode Test");
+    git("config", "user.email", "test@openzcode.local");
     fs.writeFileSync(path.join(repo, "a.txt"), "hello\n");
 
     // Unborn HEAD stage & unstage

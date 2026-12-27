@@ -80,7 +80,9 @@ function readInitialThemePreference(): ThemePreference {
 
 function readStoredNumber(key: string, fallback: number, min: number, max: number): number {
   try {
-    const raw = typeof localStorage !== "undefined" ? Number(localStorage.getItem(key)) : NaN;
+    const str = typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+    if (str === null || str.trim() === "") return fallback;
+    const raw = Number(str);
     if (Number.isFinite(raw)) return Math.max(min, Math.min(max, Math.round(raw)));
   } catch {}
   return fallback;

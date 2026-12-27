@@ -41,6 +41,7 @@ before(async () => {
     export * from ${JSON.stringify(path.join(pkgRoot, "src/store/platform.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/store/session.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/store/remote.ts"))};
+    export * from ${JSON.stringify(path.join(pkgRoot, "src/store/workbench.ts"))};
     `,
     "utf8"
   );
@@ -1198,5 +1199,16 @@ describe("Phase B: shortcuts & workbench/session/platform parity", () => {
 
     const stats = await store.getState().fetchUsageStats(fakeClient, 28);
     assert.equal(stats.totalTokens, 30);
+  });
+
+  it("defaults workbench font sizes to 14px/12px when localStorage is empty or null", () => {
+    const wb = uiMod.useWorkbenchStore;
+    assert.equal(wb.getState().uiFontSize, 14);
+    assert.equal(wb.getState().codeFontSize, 12);
+    wb.getState().setUiFontSize(99);
+    assert.equal(wb.getState().uiFontSize, 18);
+    wb.getState().setUiFontSize(4);
+    assert.equal(wb.getState().uiFontSize, 12);
+    wb.getState().setUiFontSize(14);
   });
 });

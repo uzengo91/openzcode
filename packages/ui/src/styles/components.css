@@ -909,6 +909,17 @@
   .composer-area {
     padding: 6px 14px 12px;
   }
+  .composer-tb-group {
+    gap: 2px;
+  }
+  .tb-select {
+    max-width: 88px;
+    padding: 3px 3px;
+    font-size: var(--text-ui-xs);
+  }
+  .composer-toolbar .btn.sm {
+    padding: 3px 7px;
+  }
 }
 .composer-textarea::placeholder {
   color: var(--color-foreground-subtlest);
