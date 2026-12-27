@@ -6,7 +6,11 @@ import type {
   FsEntry,
   FsListResult,
   FsReadResult,
+  GitBranchEntry,
+  GitBranchesResult,
+  GitCommitEntry,
   GitDiffResult,
+  GitLogResult,
   GitStatusResult,
   RewindPreview,
   SandboxStatus,
@@ -28,6 +32,9 @@ export interface PlatformState {
   // Git
   gitStatus: GitStatusResult | null;
   gitDiff: GitDiffResult | null;
+  gitBranches: GitBranchEntry[];
+  gitCurrentBranch: string | null;
+  gitCommits: GitCommitEntry[];
   diffStaged: boolean;
   diffPath: string | null;
   gitLoading: boolean;
@@ -50,7 +57,18 @@ export interface PlatformState {
   toggleDir: (client: OpenZCodeClient, dirPath: string) => Promise<void>;
   loadDir: (client: OpenZCodeClient, dirPath: string) => Promise<void>;
   readFile: (client: OpenZCodeClient, filePath: string, force?: boolean) => Promise<FsReadResult | null>;
+  searchFiles: (client: OpenZCodeClient, query: string) => Promise<FsEntry[]>;
+  writeFile: (client: OpenZCodeClient, filePath: string, content: string, overwrite?: boolean) => Promise<void>;
+  mkdir: (client: OpenZCodeClient, dirPath: string) => Promise<void>;
+  renameEntry: (client: OpenZCodeClient, from: string, to: string) => Promise<void>;
+  deleteEntry: (client: OpenZCodeClient, targetPath: string) => Promise<void>;
   refreshGit: (client: OpenZCodeClient, opts?: { staged?: boolean; path?: string | null }) => Promise<void>;
+  refreshBranches: (client: OpenZCodeClient) => Promise<void>;
+  checkoutBranch: (client: OpenZCodeClient, branch: string, create?: boolean) => Promise<void>;
+  stageFiles: (client: OpenZCodeClient, paths: string[], all?: boolean) => Promise<void>;
+  unstageFiles: (client: OpenZCodeClient, paths: string[], all?: boolean) => Promise<void>;
+  commitChanges: (client: OpenZCodeClient, message: string) => Promise<{ hash?: string | null }>;
+  refreshGitLog: (client: OpenZCodeClient, limit?: number) => Promise<void>;
   setDiffOptions: (client: OpenZCodeClient, staged: boolean, path: string | null) => Promise<void>;
   refreshCheckpoints: (client: OpenZCodeClient, sessionId: string | null) => Promise<void>;
   setRewindPreview: (preview: RewindPreview | null) => void;
@@ -91,6 +109,9 @@ export const usePlatformStore = create<PlatformState>((set, get) => ({
 
   gitStatus: null,
   gitDiff: null,
+  gitBranches: [],
+  gitCurrentBranch: null,
+  gitCommits: [],
   diffStaged: false,
   diffPath: null,
   gitLoading: false,
@@ -113,6 +134,9 @@ export const usePlatformStore = create<PlatformState>((set, get) => ({
       fileContents: {},
       gitStatus: null,
       gitDiff: null,
+      gitBranches: [],
+      gitCurrentBranch: null,
+      gitCommits: [],
       diffPath: null,
       checkpoints: [],
       rewindPreview: null,
@@ -370,4 +394,105 @@ export const usePlatformStore = create<PlatformState>((set, get) => ({
     })),
 
   setPreviewUrl: (previewUrl) => set({ previewUrl }),
+
+  searchFiles: async (client, query) => {
+    try {
+      const res = await client.invoke<{ entries?: FsEntry[] }>(LOCAL_PLATFORM_METHODS.FS_SEARCH, {
+        query,
+        maxResults: 80,
+      });
+      return Array.isArray(res?.entries) ? res.entries : [];
+    } catch {
+      const q = query.trim().toLowerCase();
+      return get()
+        .knownFiles.filter((p) => !q || p.toLowerCase().includes(q))
+        .slice(0, 80)
+        .map((p) => ({ name: p.split("/").pop() || p, path: p, type: "file" as const, size: 0 }));
+    }
+  },
+
+  writeFile: async (client, filePath, content, overwrite = true) => {
+    await client.invoke(LOCAL_PLATFORM_METHODS.FS_WRITE, { path: filePath, content, overwrite });
+    const parent = filePath.includes("/") ? filePath.slice(0, filePath.lastIndexOf("/")) : ".";
+    await get().loadDir(client, parent || ".");
+    await get().readFile(client, filePath, true);
+  },
+
+  mkdir: async (client, dirPath) => {
+    await client.invoke(LOCAL_PLATFORM_METHODS.FS_MKDIR, { path: dirPath });
+    const parent = dirPath.includes("/") ? dirPath.slice(0, dirPath.lastIndexOf("/")) : ".";
+    await get().loadDir(client, parent || ".");
+  },
+
+  renameEntry: async (client, from, to) => {
+    await client.invoke(LOCAL_PLATFORM_METHODS.FS_RENAME, { from, to });
+    set((s) => {
+      const nextContents = { ...s.fileContents };
+      if (nextContents[from]) {
+        nextContents[to] = { ...nextContents[from], path: to };
+        delete nextContents[from];
+      }
+      return { fileContents: nextContents };
+    });
+    const parentFrom = from.includes("/") ? from.slice(0, from.lastIndexOf("/")) : ".";
+    const parentTo = to.includes("/") ? to.slice(0, to.lastIndexOf("/")) : ".";
+    await get().loadDir(client, parentFrom || ".");
+    if (parentTo !== parentFrom) await get().loadDir(client, parentTo || ".");
+  },
+
+  deleteEntry: async (client, targetPath) => {
+    await client.invoke(LOCAL_PLATFORM_METHODS.FS_DELETE, { path: targetPath });
+    set((s) => {
+      const nextContents = { ...s.fileContents };
+      delete nextContents[targetPath];
+      return {
+        fileContents: nextContents,
+        knownFiles: s.knownFiles.filter((p) => p !== targetPath && !p.startsWith(`${targetPath}/`)),
+      };
+    });
+    const parent = targetPath.includes("/") ? targetPath.slice(0, targetPath.lastIndexOf("/")) : ".";
+    await get().loadDir(client, parent || ".");
+  },
+
+  refreshBranches: async (client) => {
+    try {
+      const res = await client.invoke<GitBranchesResult>(LOCAL_PLATFORM_METHODS.GIT_BRANCHES, {});
+      set({
+        gitBranches: Array.isArray(res?.branches) ? res.branches : [],
+        gitCurrentBranch: res?.current ?? null,
+      });
+    } catch {
+      // Ignore if backend or remote doesn't support git/branches.
+    }
+  },
+
+  checkoutBranch: async (client, branch, create = false) => {
+    await client.invoke(LOCAL_PLATFORM_METHODS.GIT_CHECKOUT, { branch, create });
+    await Promise.all([get().refreshGit(client), get().refreshBranches(client), get().refreshGitLog(client)]);
+  },
+
+  stageFiles: async (client, paths, all = false) => {
+    await client.invoke(LOCAL_PLATFORM_METHODS.GIT_STAGE, all ? { all: true } : { paths });
+    await get().refreshGit(client);
+  },
+
+  unstageFiles: async (client, paths, all = false) => {
+    await client.invoke(LOCAL_PLATFORM_METHODS.GIT_UNSTAGE, all ? { all: true } : { paths });
+    await get().refreshGit(client);
+  },
+
+  commitChanges: async (client, message) => {
+    const res = await client.invoke<{ hash?: string | null }>(LOCAL_PLATFORM_METHODS.GIT_COMMIT, { message });
+    await Promise.all([get().refreshGit(client), get().refreshGitLog(client), get().refreshBranches(client)]);
+    return res ?? {};
+  },
+
+  refreshGitLog: async (client, limit = 40) => {
+    try {
+      const res = await client.invoke<GitLogResult>(LOCAL_PLATFORM_METHODS.GIT_LOG, { limit });
+      set({ gitCommits: Array.isArray(res?.commits) ? res.commits : [] });
+    } catch {
+      // Ignore if not a git repo or unsupported.
+    }
+  },
 }));

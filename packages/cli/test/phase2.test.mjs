@@ -32,6 +32,7 @@ const {
   getSandboxStatus,
 } = require("../src/sandbox");
 const { JsonStorage } = require("../src/storage/jsonstore");
+const { SqliteStorage } = require("../src/storage/sqlite");
 const { getTool, resolveInWorkspace } = require("../src/agent/tools");
 const { runAgentTurn } = require("../src/agent/loop");
 const commands = require("../src/commands");
@@ -1031,3 +1032,124 @@ test("checkpoint/list rejects cross-workspace enumeration when sessionId is omit
     fs.rmSync(otherDir, { recursive: true, force: true });
   }
 });
+
+/* ---------------- 5. Phase B: archive, rename, deleteArchived, usage/stats ---------------- */
+
+test("SqliteStorage and JsonStorage share parity for archiveSession, deleteArchivedSessions, and getUsageStats", () => {
+  const tmp = makeTempDir("openzcode-pB-store-");
+  const wsA = path.join(tmp, "wsA");
+  const wsB = path.join(tmp, "wsB");
+  fs.mkdirSync(wsA, { recursive: true });
+  fs.mkdirSync(wsB, { recursive: true });
+
+  const stores = [
+    ["json", new JsonStorage(path.join(tmp, "db.json"))],
+  ];
+  try {
+    stores.push(["sqlite", new SqliteStorage(path.join(tmp, "db.sqlite"))]);
+  } catch (err) {
+    // Allow environments lacking node:sqlite to still test JsonStorage.
+    if (!String(err?.message || "").includes("sqlite")) throw err;
+  }
+
+  try {
+    for (const [label, store] of stores) {
+      const s1 = store.createSession({ title: "Active", workspace: wsA });
+      const s2 = store.createSession({ title: "To Archive", workspace: wsA });
+      const s3 = store.createSession({ title: "Other WS Archived", workspace: wsB });
+
+      store.recordModelUsage({
+        sessionId: s1.id,
+        model: "glm-test",
+        promptTokens: 120,
+        completionTokens: 80,
+        durationMs: 250,
+      });
+      store.recordToolUse({ sessionId: s1.id, tool: "read_file", ok: true, durationMs: 12 });
+      store.recordToolUse({ sessionId: s1.id, tool: "bash", ok: false, durationMs: 88 });
+
+      const arch = store.archiveSession(s2.id, true);
+      assert.equal(Boolean(arch.archived), true, `${label}: archiveSession(true)`);
+      store.archiveSession(s3.id, true);
+
+      const unarch = store.archiveSession(s2.id, false);
+      assert.equal(Boolean(unarch.archived), false, `${label}: archiveSession(false)`);
+      store.archiveSession(s2.id, true);
+
+      const stats = store.getUsageStats({ days: 28 });
+      assert.equal(stats.days, 28, `${label}: days`);
+      assert.equal(stats.sessionsCount, 3, `${label}: sessionsCount`);
+      assert.equal(stats.archivedCount, 2, `${label}: archivedCount`);
+      assert.equal(stats.requests, 1, `${label}: requests`);
+      assert.equal(stats.promptTokens, 120, `${label}: promptTokens`);
+      assert.equal(stats.completionTokens, 80, `${label}: completionTokens`);
+      assert.equal(stats.totalTokens, 200, `${label}: totalTokens`);
+      assert.equal(stats.toolCalls, 2, `${label}: toolCalls`);
+      assert.equal(stats.toolErrors, 1, `${label}: toolErrors`);
+      assert.equal(stats.daily.length, 28, `${label}: daily len`);
+      assert.equal(stats.byModel[0].model, "glm-test", `${label}: byModel`);
+
+      const delA = store.deleteArchivedSessions({ workspace: wsA });
+      assert.equal(delA.deleted, 1, `${label}: deleteArchivedSessions scoped to wsA`);
+      assert.equal(store.getSession(s2.id), null, `${label}: s2 deleted`);
+      assert.ok(store.getSession(s1.id), `${label}: active s1 preserved`);
+      assert.ok(store.getSession(s3.id), `${label}: wsB archived s3 preserved`);
+
+      store.close?.();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("app-server exposes session/rename, session/archive, session/deleteArchived, and usage/stats", async () => {
+  const cfgDir = makeTempDir("openzcode-pB-rpc-cfg-");
+  const wsDir = makeTempDir("openzcode-pB-rpc-ws-");
+  const entry = fileURLToPath(new URL("../src/index.js", import.meta.url));
+
+  const proc = spawn(process.execPath, [entry, "app-server", "--stdio"], {
+    env: {
+      ...process.env,
+      OPENZCODE_CONFIG_DIR: cfgDir,
+      OPENZCODE_WORKSPACE: wsDir,
+      OPENZCODE_AUTOMATION_TICK_MS: "60000",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const rpc = createRpc({ input: proc.stdout, output: proc.stdin });
+
+  try {
+    await rpc.request("initialize", {});
+    const s1 = await rpc.request("session/create", { title: "Initial" });
+    const s2 = await rpc.request("session/create", { title: "Archive Me" });
+
+    const renamed = await rpc.request("session/rename", { sessionId: s1.id, title: "Updated Title" });
+    assert.equal(renamed.title, "Updated Title");
+    await assert.rejects(() => rpc.request("session/rename", { sessionId: s1.id, title: "   " }));
+
+    const archived = await rpc.request("session/archive", { sessionId: s2.id, archived: true });
+    assert.equal(archived.archived, true);
+
+    const statsBefore = await rpc.request("usage/stats", { days: 14 });
+    assert.equal(statsBefore.days, 14);
+    assert.equal(statsBefore.sessionsCount, 2);
+    assert.equal(statsBefore.archivedCount, 1);
+
+    const delRes = await rpc.request("session/deleteArchived", { workspace: wsDir });
+    assert.equal(delRes.deleted, 1);
+
+    const listAfter = await rpc.request("session/list", {});
+    assert.equal(listAfter.some((s) => s.id === s2.id), false);
+    assert.equal(listAfter.some((s) => s.id === s1.id && s.title === "Updated Title"), true);
+  } finally {
+    rpc.close();
+    proc.stdin.end();
+    await new Promise((resolve) => {
+      const t = setTimeout(() => { proc.kill("SIGKILL"); resolve(); }, 3000);
+      proc.once("exit", () => { clearTimeout(t); resolve(); });
+    });
+    fs.rmSync(cfgDir, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+

@@ -10,7 +10,23 @@ import type {
 } from "./lib/shared";
 
 export type ThemeMode = "dark" | "light";
+export type ThemePreference = "system" | "dark" | "light";
 export type SidePaneTab = "files" | "diff" | "terminal" | "preview";
+export type SettingsSectionId =
+  | "appearance"
+  | "providers"
+  | "mcp"
+  | "extensions"
+  | "hooks"
+  | "memory"
+  | "automations"
+  | "remote"
+  | "channels"
+  | "shortcuts"
+  | "usage"
+  | "browser"
+  | "updates"
+  | "sandbox";
 export type ModalId =
   | null
   | "settings"
@@ -18,7 +34,9 @@ export type ModalId =
   | "marketplace"
   | "memory"
   | "hooks"
-  | "remote";
+  | "remote"
+  | "commandCenter"
+  | "trajectory";
 
 export interface EngineStatus {
   state: "starting" | "ready" | "restarting" | "crashed" | "stopped" | "error" | "disconnected";
@@ -74,6 +92,7 @@ export interface SessionSummary {
   title: string;
   workspace?: string;
   model?: string | null;
+  archived?: boolean;
   createdAt?: string | number | null;
   updatedAt?: string | number | null;
   phase?: Phase;
@@ -287,6 +306,74 @@ export interface ChannelPairingResult {
   ttlMs: number;
   maxAttempts?: number;
   channel?: string | null;
+}
+
+export interface GitBranchEntry {
+  name: string;
+  shortHash: string;
+  upstream?: string | null;
+  current: boolean;
+}
+
+export interface GitBranchesResult {
+  isRepo: boolean;
+  current: string | null;
+  branches: GitBranchEntry[];
+}
+
+export interface GitCommitEntry {
+  hash: string;
+  shortHash: string;
+  parents: string[];
+  author: string;
+  relativeDate: string;
+  refs: string[];
+  subject: string;
+}
+
+export interface GitLogResult {
+  isRepo: boolean;
+  commits: GitCommitEntry[];
+}
+
+export interface UsageStatsResult {
+  days: number;
+  sessionsCount: number;
+  archivedCount: number;
+  requests: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  avgDurationMs: number;
+  toolCalls: number;
+  toolErrors: number;
+  byModel: Array<{
+    model: string;
+    requests: number;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  }>;
+  byTool: Array<{
+    tool: string;
+    calls: number;
+    errors: number;
+    avgDurationMs: number;
+  }>;
+  daily: Array<{
+    date: string;
+    tokens: number;
+    requests: number;
+  }>;
+}
+
+export interface AttachmentDraft {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  previewUrl?: string;
+  textContent?: string;
 }
 
 export interface UpdateCheckResult {

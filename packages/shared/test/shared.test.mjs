@@ -625,8 +625,19 @@ test("platform: grouped RPC/event constants, disjoint routing sets, and predicat
   assert.deepEqual(LOCAL_PLATFORM_METHODS, {
     FS_LIST: "fs/list",
     FS_READ: "fs/read",
+    FS_WRITE: "fs/write",
+    FS_MKDIR: "fs/mkdir",
+    FS_RENAME: "fs/rename",
+    FS_DELETE: "fs/delete",
+    FS_SEARCH: "fs/search",
     GIT_STATUS: "git/status",
     GIT_DIFF: "git/diff",
+    GIT_BRANCHES: "git/branches",
+    GIT_CHECKOUT: "git/checkout",
+    GIT_STAGE: "git/stage",
+    GIT_UNSTAGE: "git/unstage",
+    GIT_COMMIT: "git/commit",
+    GIT_LOG: "git/log",
     TERMINAL_CREATE: "terminal/create",
     TERMINAL_WRITE: "terminal/write",
     TERMINAL_RESIZE: "terminal/resize",
@@ -678,14 +689,14 @@ test("platform: grouped RPC/event constants, disjoint routing sets, and predicat
     ...APP_CONTROL_METHODS,
   });
 
-  assert.equal(LOCAL_PLATFORM_METHOD_LIST.length, 13);
-  assert.equal(LOCAL_PLATFORM_METHOD_SET.size, 13);
+  assert.equal(LOCAL_PLATFORM_METHOD_LIST.length, 24);
+  assert.equal(LOCAL_PLATFORM_METHOD_SET.size, 24);
   assert.equal(ENGINE_EXTENSION_METHOD_SET.size, 3);
   assert.equal(REMOTE_CONTROL_METHOD_SET.size, 3);
   assert.equal(CHANNELS_CONTROL_METHOD_SET.size, 2);
   assert.equal(APP_CONTROL_METHOD_SET.size, 1);
-  assert.equal(PLATFORM_METHOD_LIST.length, 22);
-  assert.equal(PLATFORM_METHOD_SET.size, 22);
+  assert.equal(PLATFORM_METHOD_LIST.length, 33);
+  assert.equal(PLATFORM_METHOD_SET.size, 33);
 
   // Pairwise disjointness across all routing groups to prevent misrouting
   const groups = [

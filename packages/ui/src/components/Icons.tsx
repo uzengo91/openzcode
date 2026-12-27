@@ -111,3 +111,51 @@ export const IconCopy: React.FC<IconProps> = ({ size, className }) => (
 export const IconRotateCcw: React.FC<IconProps> = ({ size, className }) => (
   <svg {...base(size)} className={className}><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /></svg>
 );
+
+export const IconSearch: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size)} className={className}><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.35-4.35" /></svg>
+);
+
+export const IconArchive: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size)} className={className}><rect x="2" y="4" width="20" height="5" rx="1" /><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9M10 13h4" /></svg>
+);
+
+export const IconEdit: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size)} className={className}><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>
+);
+
+export const IconCheck: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size)} className={className}><path d="M20 6L9 17l-5-5" /></svg>
+);
+
+export const IconActivity: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size)} className={className}><path d="M22 12h-4l-3 9L9 3l-3 9H2" /></svg>
+);
+
+export const IconBarChart: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size)} className={className}><path d="M12 20V10M18 20V4M6 20v-4" /></svg>
+);
+
+export const IconKeyboard: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size)} className={className}><rect x="2" y="4" width="20" height="16" rx="2" /><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10" /></svg>
+);
+
+export const IconPaperclip: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size)} className={className}><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" /></svg>
+);
+
+export const IconFilePlus: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size)} className={className}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6M12 18v-6M9 15h6" /></svg>
+);
+
+export const IconFolderPlus: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size)} className={className}><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /><path d="M12 11v6M9 14h6" /></svg>
+);
+
+export const IconMoreHorizontal: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size)} className={className}><circle cx="12" cy="12" r="1.2" /><circle cx="19" cy="12" r="1.2" /><circle cx="5" cy="12" r="1.2" /></svg>
+);
+
+export const IconCommand: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size)} className={className}><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z" /></svg>
+);

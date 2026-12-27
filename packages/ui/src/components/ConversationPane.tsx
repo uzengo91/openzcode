@@ -5,7 +5,7 @@ import { usePlatformStore } from "../store/platform";
 import { useSessionStore } from "../store/session";
 import { useWorkbenchStore } from "../store/workbench";
 import { MarkdownView } from "./MarkdownView";
-import { IconChevronDown, IconChevronRight, IconRotateCcw } from "./Icons";
+import { IconChevronDown, IconChevronRight, IconCheck, IconCopy, IconRotateCcw } from "./Icons";
 
 interface ConversationPaneProps {
   client: OpenZCodeClient;
@@ -332,12 +332,19 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
   const config = useSessionStore((s) => s.config);
   const checkpoints = usePlatformStore((s) => s.checkpoints);
   const setActiveSideTab = useWorkbenchStore((s) => s.setActiveSideTab);
+  const pushToast = useWorkbenchStore((s) => s.pushToast);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const [todoOpen, setTodoOpen] = useState(false);
+  const [expandedSubagents, setExpandedSubagents] = useState<Record<string, boolean>>({});
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
 
   const items = snapshot?.items ?? [];
   const liveText = snapshot?.liveText ?? "";
   const pendingInteractions = snapshot?.pendingInteractions ?? [];
   const usage = snapshot?.usage;
+  const todos = snapshot?.todos ?? [];
+  const todoDoneCount = todos.filter((t) => t.status === "completed").length;
   const lastError = snapshot?.lastError;
 
   const { toolItemsById, toolResultsByUseId } = useMemo(() => {
@@ -407,6 +414,18 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
     config?.providers?.[0];
   const modelLabel = snapshot?.model || defaultProvider?.model || "未配置模型";
 
+  const copyText = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedMsgId(id);
+      setTimeout(() => setCopiedMsgId((cur) => (cur === id ? null : cur)), 1500);
+    } catch {
+      pushToast("复制失败，请手动选中文本", "warn");
+    }
+  };
+
+  const totalBreakdown = usage ? Math.max(1, usage.inputTokens + usage.outputTokens + (usage.cacheReadTokens || 0) + (usage.cacheWriteTokens || 0)) : 1;
+
   return (
     <>
       <div className="chat-header">
@@ -429,12 +448,67 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
         <div className="chat-header-right">
           <span className="badge mono">{modelLabel}</span>
           {usage && usage.totalTokens > 0 && (
-            <span className="badge tabular" title="累计 Token 用量">
-              {usage.inputTokens} in / {usage.outputTokens} out
-            </span>
+            <div className="usage-popover-wrap">
+              <button
+                type="button"
+                className="badge tabular usage-badge-btn"
+                title="点击查看上下文 Token 构成"
+                onClick={() => setUsageOpen((v) => !v)}
+              >
+                {usage.totalTokens.toLocaleString()} tok
+              </button>
+              {usageOpen && (
+                <div className="usage-popover">
+                  <div className="goal-popover-title">上下文与 Token 构成</div>
+                  <div className="ctx-bar">
+                    <span style={{ width: `${(usage.inputTokens / totalBreakdown) * 100}%`, background: "#0b7fff" }} />
+                    <span style={{ width: `${(usage.outputTokens / totalBreakdown) * 100}%`, background: "#5ca7ff" }} />
+                    <span style={{ width: `${((usage.cacheReadTokens || 0) / totalBreakdown) * 100}%`, background: "#46bf72" }} />
+                    <span style={{ width: `${((usage.cacheWriteTokens || 0) / totalBreakdown) * 100}%`, background: "#9e77ed" }} />
+                  </div>
+                  <div className="usage-kv tabular">
+                    <span>输入 (input)</span><span>{usage.inputTokens.toLocaleString()}</span>
+                    <span>输出 (output)</span><span>{usage.outputTokens.toLocaleString()}</span>
+                    <span>缓存命中 (cache read)</span><span>{(usage.cacheReadTokens || 0).toLocaleString()}</span>
+                    <span>缓存写入 (cache write)</span><span>{(usage.cacheWriteTokens || 0).toLocaleString()}</span>
+                    <strong>总计</strong><strong>{usage.totalTokens.toLocaleString()}</strong>
+                  </div>
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>
+
+      {todos.length > 0 && (
+        <div className="todo-banner">
+          <button
+            type="button"
+            className="todo-banner-head"
+            onClick={() => setTodoOpen((v) => !v)}
+          >
+            {todoOpen ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
+            <span>任务清单 Todo</span>
+            <span className="todo-progress-track">
+              <span
+                className="todo-progress-fill"
+                style={{ width: `${Math.round((todoDoneCount / Math.max(1, todos.length)) * 100)}%` }}
+              />
+            </span>
+            <span className="tabular faint">{todoDoneCount}/{todos.length}</span>
+          </button>
+          {todoOpen && (
+            <div className="todo-banner-list">
+              {todos.map((t, idx) => (
+                <div key={t.id || idx} className={`todo-row ${t.status === "completed" ? "completed" : ""}`}>
+                  <span>{t.status === "completed" ? "☑" : t.status === "in_progress" ? "◐" : "○"}</span>
+                  <span>{t.content}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       <div ref={scrollRef} className="transcript-scroll">
         <div className="transcript-inner">
@@ -520,9 +594,28 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
                       ) : typeof item.text === "string" && item.text ? (
                         <MarkdownView content={item.text} />
                       ) : null}
-                      {cpId && (
-                        <div className="msg-footer">
-                          <div className="msg-actions">
+                      <div className="msg-footer">
+                        <div className="msg-actions">
+                          <button
+                            type="button"
+                            className="btn ghost sm"
+                            title="复制回复文本"
+                            onClick={() => {
+                              const fullText = parts.length > 0
+                                ? parts
+                                    .filter((p) => p.type === "text" && typeof p.text === "string")
+                                    .map((p) => String(p.text))
+                                    .join("\n\n")
+                                : typeof item.text === "string"
+                                  ? item.text
+                                  : "";
+                              if (fullText) void copyText(item.id, fullText);
+                            }}
+                          >
+                            {copiedMsgId === item.id ? <IconCheck size={11} /> : <IconCopy size={11} />}
+                            <span>{copiedMsgId === item.id ? "已复制" : "复制"}</span>
+                          </button>
+                          {cpId && (
                             <button
                               type="button"
                               className="btn ghost sm"
@@ -532,27 +625,47 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
                               <IconRotateCcw size={11} />
                               <span>快照回滚</span>
                             </button>
-                          </div>
+                          )}
                         </div>
-                      )}
+                      </div>
                     </article>
                   );
                 }
 
                 if (item.kind === "subagent") {
                   const st = String(item.status || "running");
+                  const isOpen = Boolean(expandedSubagents[item.id]);
                   return (
-                    <div key={item.id} className="subagent-card">
-                      <span
-                        className={`status-dot ${
-                          st === "running" ? "starting" : st === "done" || st === "completed" ? "ready" : "error"
-                        }`}
-                      />
-                      <span>
-                        <strong>子代理</strong> [{String(item.agentType || "general")}]{" "}
-                        {String(item.description || "")}
-                      </span>
-                      {item.lastTool ? <span className="mono faint">· {String(item.lastTool)}…</span> : null}
+                    <div key={item.id} className="disclosure-card subagent-drill-card">
+                      <button
+                        type="button"
+                        className="disclosure-head"
+                        onClick={() =>
+                          setExpandedSubagents((s) => ({ ...s, [item.id]: !isOpen }))
+                        }
+                      >
+                        {isOpen ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
+                        <span
+                          className={`status-dot ${
+                            st === "running" ? "starting" : st === "done" || st === "completed" ? "ready" : "error"
+                          }`}
+                        />
+                        <span style={{ color: "var(--color-foreground)", fontWeight: 500 }}>
+                          子代理 [{String(item.agentType || "general")}]
+                        </span>
+                        <span className="truncate" style={{ flex: 1 }}>
+                          {String(item.description || "")}
+                        </span>
+                        <span className={`badge ${st === "running" ? "yellow" : st === "done" || st === "completed" ? "green" : "red"}`}>
+                          {st}
+                        </span>
+                      </button>
+                      {isOpen && (
+                        <div className="disclosure-body">
+                          <div className="tool-label">状态详情</div>
+                          <pre>{JSON.stringify(item, null, 2)}</pre>
+                        </div>
+                      )}
                     </div>
                   );
                 }

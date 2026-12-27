@@ -79,7 +79,12 @@ export interface SessionState {
   openSession: (client: OpenZCodeClient, sessionId: string) => Promise<void>;
   createSession: (client: OpenZCodeClient, title?: string) => Promise<SessionSummary | null>;
   forkSession: (client: OpenZCodeClient, sessionId: string) => Promise<SessionSummary | null>;
+  renameSession: (client: OpenZCodeClient, sessionId: string, title: string) => Promise<void>;
+  archiveSession: (client: OpenZCodeClient, sessionId: string, archived?: boolean) => Promise<void>;
+  deleteArchivedSessions: (client: OpenZCodeClient) => Promise<number>;
   deleteSession: (client: OpenZCodeClient, sessionId: string) => Promise<void>;
+  fetchInputHistory: (client: OpenZCodeClient, sessionId?: string | null) => Promise<string[]>;
+  fetchUsageStats: (client: OpenZCodeClient, days?: number) => Promise<import("../types").UsageStatsResult | null>;
   sendText: (client: OpenZCodeClient, text: string) => Promise<void>;
   stopTurn: (client: OpenZCodeClient) => Promise<void>;
   switchMode: (client: OpenZCodeClient, mode: Mode, syncGlobal?: boolean) => Promise<void>;
@@ -601,5 +606,62 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     );
     assertAckOk(ack, dryRun ? "预览回滚" : "执行回滚");
     return ack ?? null;
+  },
+
+  renameSession: async (client, sessionId, title) => {
+    const trimmed = title.trim();
+    if (!sessionId || !trimmed) return;
+    await client.invoke("session/rename", { sessionId, title: trimmed });
+    set((s) => ({
+      sessions: s.sessions.map((item) => (item.id === sessionId ? { ...item, title: trimmed } : item)),
+    }));
+  },
+
+  archiveSession: async (client, sessionId, archived = true) => {
+    if (!sessionId) return;
+    await client.invoke("session/archive", { sessionId, archived });
+    set((s) => ({
+      sessions: s.sessions.map((item) => (item.id === sessionId ? { ...item, archived } : item)),
+    }));
+  },
+
+  deleteArchivedSessions: async (client) => {
+    const ws = get().workspace;
+    const res = await client.invoke<{ deleted?: number }>("session/deleteArchived", ws ? { workspace: ws } : {});
+    set((s) => {
+      const remaining = s.sessions.filter((item) => !item.archived);
+      const currentAlive = remaining.some((item) => item.id === s.currentSessionId);
+      return {
+        sessions: remaining,
+        currentSessionId: currentAlive ? s.currentSessionId : (remaining[0]?.id ?? null),
+      };
+    });
+    return Number(res?.deleted || 0);
+  },
+
+  fetchInputHistory: async (client, sessionId) => {
+    try {
+      const res = await client.invoke<unknown>("session/inputHistory", sessionId ? { sessionId } : {});
+      if (Array.isArray(res)) {
+        return res
+          .map((item) => (typeof item === "string" ? item : typeof (item as { text?: unknown })?.text === "string" ? String((item as { text: unknown }).text) : ""))
+          .filter(Boolean);
+      }
+      if (res && typeof res === "object" && Array.isArray((res as { history?: unknown[] }).history)) {
+        return (res as { history: unknown[] }).history
+          .map((item) => (typeof item === "string" ? item : ""))
+          .filter(Boolean);
+      }
+    } catch {}
+    return [];
+  },
+
+  fetchUsageStats: async (client, days = 28) => {
+    try {
+      const res = await client.invoke<import("../types").UsageStatsResult>("usage/stats", { days });
+      return res && typeof res === "object" ? res : null;
+    } catch {
+      return null;
+    }
   },
 }));

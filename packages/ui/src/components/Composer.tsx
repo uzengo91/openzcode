@@ -1,11 +1,11 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { Effort, Mode } from "../lib/shared";
 import type { OpenZCodeClient } from "../transport/client";
 import { usePlatformStore } from "../store/platform";
 import { useSessionStore } from "../store/session";
 import { useWorkbenchStore } from "../store/workbench";
-import type { AutocompleteCandidate } from "../types";
-import { IconClose, IconTarget } from "./Icons";
+import type { AttachmentDraft, AutocompleteCandidate } from "../types";
+import { IconClose, IconPaperclip, IconTarget } from "./Icons";
 
 interface ComposerProps {
   client: OpenZCodeClient;
@@ -21,6 +21,7 @@ const BUILTIN_COMMANDS: AutocompleteCandidate[] = [
 export const Composer: React.FC<ComposerProps> = ({ client }) => {
   const draft = useSessionStore((s) => s.draft);
   const setDraft = useSessionStore((s) => s.setDraft);
+  const currentSessionId = useSessionStore((s) => s.currentSessionId);
   const snapshot = useSessionStore((s) => s.getCurrentSnapshot());
   const config = useSessionStore((s) => s.config);
   const slashCommands = useSessionStore((s) => s.slashCommands);
@@ -35,6 +36,7 @@ export const Composer: React.FC<ComposerProps> = ({ client }) => {
   const deleteQueueItem = useSessionStore((s) => s.deleteQueueItem);
   const setAutoDrain = useSessionStore((s) => s.setAutoDrain);
   const setGoal = useSessionStore((s) => s.setGoal);
+  const fetchInputHistory = useSessionStore((s) => s.fetchInputHistory);
 
   const knownFiles = usePlatformStore((s) => s.knownFiles);
   const toasts = useWorkbenchStore((s) => s.toasts);
@@ -42,12 +44,25 @@ export const Composer: React.FC<ComposerProps> = ({ client }) => {
   const pushToast = useWorkbenchStore((s) => s.pushToast);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [acIndex, setAcIndex] = useState(0);
   const [acDismissed, setAcDismissed] = useState(false);
   const [goalDrawerOpen, setGoalDrawerOpen] = useState(false);
   const [goalText, setGoalText] = useState("");
   const [goalVerify, setGoalVerify] = useState("");
   const [goalMaxRounds, setGoalMaxRounds] = useState("5");
+  const [inputHistory, setInputHistory] = useState<string[]>([]);
+  const [historyCursor, setHistoryCursor] = useState<number>(-1);
+  const [savedDraftBeforeHistory, setSavedDraftBeforeHistory] = useState("");
+  const [attachments, setAttachments] = useState<AttachmentDraft[]>([]);
+
+  useEffect(() => {
+    let alive = true;
+    void fetchInputHistory(client, currentSessionId).then((items) => {
+      if (alive && items.length > 0) setInputHistory(items);
+    });
+    return () => { alive = false; };
+  }, [client, currentSessionId, fetchInputHistory]);
 
   const queue = snapshot?.queue ?? [];
   const autoDrain = snapshot?.autoDrain ?? true;
@@ -111,12 +126,72 @@ export const Composer: React.FC<ComposerProps> = ({ client }) => {
     });
   };
 
+  const addFiles = (files: FileList | File[]) => {
+    const arr = Array.from(files);
+    for (const file of arr) {
+      if (file.size > 5 * 1024 * 1024) {
+        pushToast(`附件过大（超过 5MB）: ${file.name}`, "warn");
+        continue;
+      }
+      const id = `att_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+      const isImage = file.type.startsWith("image/");
+      const isText =
+        file.type.startsWith("text/") ||
+        /\.(md|txt|json|ts|tsx|js|jsx|mjs|cjs|py|go|rs|css|html|yml|yaml|sql)$/i.test(file.name);
+      if (isImage) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          setAttachments((prev) => [
+            ...prev.slice(-5),
+            { id, name: file.name, mimeType: file.type, size: file.size, previewUrl: String(reader.result || "") },
+          ]);
+        };
+        reader.readAsDataURL(file);
+      } else if (isText) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const text = String(reader.result || "").slice(0, 12_000);
+          setAttachments((prev) => [
+            ...prev.slice(-5),
+            { id, name: file.name, mimeType: file.type || "text/plain", size: file.size, textContent: text },
+          ]);
+        };
+        reader.readAsText(file);
+      } else {
+        setAttachments((prev) => [
+          ...prev.slice(-5),
+          { id, name: file.name, mimeType: file.type || "application/octet-stream", size: file.size },
+        ]);
+      }
+    }
+  };
+
   const handleSend = async () => {
-    const trimmed = draft.trim();
-    if (!trimmed) return;
+    const rawTrimmed = draft.trim();
+    if (!rawTrimmed && attachments.length === 0) return;
+
+    const attachmentSuffix = attachments.length
+      ? "\n\n" +
+        attachments
+          .map((a) =>
+            a.textContent
+              ? `<attachment name="${a.name}" bytes="${a.size}">\n${a.textContent}\n</attachment>`
+              : `[附件: ${a.name} (${a.mimeType}, ${Math.max(1, Math.round(a.size / 1024))} KB)]`
+          )
+          .join("\n")
+      : "";
+    const outbound = (rawTrimmed || "请查看附件内容") + attachmentSuffix;
+
     setDraft("");
+    setAttachments([]);
     setAcDismissed(false);
+    setHistoryCursor(-1);
+    if (rawTrimmed) {
+      setInputHistory((prev) => [rawTrimmed, ...prev.filter((x) => x !== rawTrimmed)].slice(0, 50));
+    }
     requestAnimationFrame(() => resizeTextarea(textareaRef.current));
+
+    const trimmed = rawTrimmed;
 
     // Local /goal shortcuts route cleanly to v2 setGoal command
     if (trimmed === "/goal clear") {
@@ -160,11 +235,9 @@ export const Composer: React.FC<ComposerProps> = ({ client }) => {
       setGoalDrawerOpen(true);
       return;
     }
-    // `/goal <text> [--verify ...] [--max-rounds N]` forwards directly to sendText so
-    // GoalRunner parses flags accurately and starts the first turn synchronously.
 
     try {
-      await sendText(client, trimmed);
+      await sendText(client, outbound);
       if (isRunning) pushToast("已加入排队", "info");
     } catch (err) {
       pushToast(`发送失败: ${err instanceof Error ? err.message : String(err)}`, "error");
@@ -217,6 +290,26 @@ export const Composer: React.FC<ComposerProps> = ({ client }) => {
         setAcDismissed(true);
         return;
       }
+    }
+
+    // ↑ / ↓ input history navigation when caret is on first/last line
+    const el = e.currentTarget;
+    if (e.key === "ArrowUp" && inputHistory.length > 0 && el.selectionStart === 0 && el.selectionEnd === 0) {
+      e.preventDefault();
+      if (historyCursor === -1) setSavedDraftBeforeHistory(draft);
+      const next = Math.min(historyCursor + 1, inputHistory.length - 1);
+      setHistoryCursor(next);
+      setDraft(inputHistory[next]);
+      requestAnimationFrame(() => resizeTextarea(textareaRef.current));
+      return;
+    }
+    if (e.key === "ArrowDown" && historyCursor >= 0 && el.selectionStart === draft.length) {
+      e.preventDefault();
+      const next = historyCursor - 1;
+      setHistoryCursor(next);
+      setDraft(next < 0 ? savedDraftBeforeHistory : inputHistory[next]);
+      requestAnimationFrame(() => resizeTextarea(textareaRef.current));
+      return;
     }
 
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -365,6 +458,40 @@ export const Composer: React.FC<ComposerProps> = ({ client }) => {
         )}
 
         <div className="composer-card">
+          {attachments.length > 0 && (
+            <div className="composer-attachments">
+              {attachments.map((att) => (
+                <div key={att.id} className="attachment-chip" title={`${att.name} (${att.size} bytes)`}>
+                  {att.previewUrl && (
+                    <img src={att.previewUrl} alt={att.name} className="attachment-thumb" />
+                  )}
+                  <span className="truncate mono" style={{ maxWidth: 140 }}>{att.name}</span>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 16, height: 16 }}
+                    title="移除附件"
+                    onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                  >
+                    <IconClose size={10} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept="image/*,.txt,.md,.json,.ts,.tsx,.js,.jsx,.mjs,.cjs,.py,.go,.rs,.css,.html,.yml,.yaml,.sql"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) addFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
+
           <textarea
             ref={textareaRef}
             className="composer-textarea"
@@ -379,12 +506,28 @@ export const Composer: React.FC<ComposerProps> = ({ client }) => {
               setDraft(e.target.value);
               setAcDismissed(false);
               setAcIndex(0);
+              setHistoryCursor(-1);
               resizeTextarea(e.target);
+            }}
+            onPaste={(e) => {
+              if (e.clipboardData?.files && e.clipboardData.files.length > 0) {
+                addFiles(e.clipboardData.files);
+              }
             }}
             onKeyDown={handleKeyDown}
           />
           <div className="composer-toolbar">
             <div className="composer-tb-group">
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 26, height: 26 }}
+                title="添加图片或文本附件（也支持直接粘贴图片）"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <IconPaperclip size={13} />
+              </button>
+
               <select
                 className="tb-select"
                 value={effectiveMode}
@@ -467,7 +610,7 @@ export const Composer: React.FC<ComposerProps> = ({ client }) => {
               <button
                 type="button"
                 className="btn primary sm"
-                disabled={!draft.trim()}
+                disabled={!draft.trim() && attachments.length === 0}
                 onClick={() => void handleSend()}
               >
                 {isRunning ? "排队" : "发送"}

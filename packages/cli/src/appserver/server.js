@@ -143,6 +143,7 @@ function runAppServer({ allowCrossWorkspace = false } = {}) {
       title: s.title,
       workspace: s.workspace,
       model: s.model,
+      archived: Boolean(s.archived),
       createdAt: s.created_at,
       updatedAt: s.updated_at,
     };
@@ -732,6 +733,48 @@ function runAppServer({ allowCrossWorkspace = false } = {}) {
     }
     return { deleted: true };
   }));
+
+  rpc.on("session/rename", guard((p) => {
+    const sessionId = String(p.sessionId || "").trim();
+    const title = String(p.title || "").trim().slice(0, 120);
+    if (!sessionId) throw new Error("缺少 sessionId");
+    if (!title) throw new Error("标题不能为空");
+    const existing = storage.getSession(sessionId);
+    if (!existing) throw new Error(`会话不存在: ${sessionId}`);
+    storage.touchSession(sessionId, { title });
+    const updated = storage.getSession(sessionId);
+    if (projectionStore) {
+      if (projectionStore.hasSession(sessionId)) {
+        projectionStore.commitDelta(sessionId, [{ op: "session_meta", title }]);
+      }
+      projectionStore.publishSessionsIndex(workspaceKey(updated.workspace || defaultWorkspace));
+    }
+    return publicSession(updated);
+  }));
+
+  rpc.on("session/archive", guard((p) => {
+    const sessionId = String(p.sessionId || "").trim();
+    if (!sessionId) throw new Error("缺少 sessionId");
+    const existing = storage.getSession(sessionId);
+    if (!existing) throw new Error(`会话不存在: ${sessionId}`);
+    const archived = p.archived !== false;
+    const updated = storage.archiveSession(sessionId, archived);
+    if (projectionStore) {
+      projectionStore.publishSessionsIndex(workspaceKey(updated?.workspace || defaultWorkspace));
+    }
+    return publicSession(updated);
+  }));
+
+  rpc.on("session/deleteArchived", guard((p) => {
+    const ws = p.workspace ? resolveWorkspace(p.workspace) : undefined;
+    const res = storage.deleteArchivedSessions({ workspace: ws });
+    if (projectionStore) {
+      projectionStore.publishSessionsIndex(workspaceKey(ws || defaultWorkspace));
+    }
+    return res;
+  }));
+
+  rpc.on("usage/stats", guard((p) => storage.getUsageStats({ days: p?.days })));
 
   rpc.on("session/compact", guard(async (p) => {
     const env = createCommandEnvelope({

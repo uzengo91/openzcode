@@ -31,19 +31,96 @@ class JsonStorage {
   }
 
   createSession({ title = "新会话", workspace, model = null, parentId = null }) {
-    const s = { id: id("sess"), title, workspace, model, parent_id: parentId, created_at: now(), updated_at: now() };
+    const s = { id: id("sess"), title, workspace, model, parent_id: parentId, archived: 0, created_at: now(), updated_at: now() };
     this.data.sessions.push(s);
     this._flush();
     return s;
   }
 
-  touchSession(sessionId, { title, model } = {}) {
+  touchSession(sessionId, { title, model, archived } = {}) {
     const s = this.data.sessions.find((x) => x.id === sessionId);
     if (!s) return;
     s.updated_at = now();
     if (title !== undefined) s.title = title;
     if (model !== undefined) s.model = model;
+    if (archived !== undefined) s.archived = archived ? 1 : 0;
     this._flush();
+  }
+
+  archiveSession(sessionId, archived = true) {
+    this.touchSession(sessionId, { archived: Boolean(archived) });
+    return this.getSession(sessionId);
+  }
+
+  deleteArchivedSessions({ workspace } = {}) {
+    const toDelete = this.data.sessions
+      .filter((s) => Boolean(s.archived) && (!workspace || s.workspace === workspace))
+      .map((s) => s.id);
+    for (const sid of toDelete) this.deleteSession(sid);
+    return { deleted: toDelete.length };
+  }
+
+  getUsageStats({ days = 28 } = {}) {
+    const windowDays = Math.max(7, Math.min(Math.floor(Number(days) || 28), 90));
+    const cutoffDate = new Date(Date.now() - (windowDays - 1) * 86_400_000).toISOString().slice(0, 10);
+    const byModelMap = new Map();
+    const dailyMap = new Map();
+    for (let i = windowDays - 1; i >= 0; i -= 1) {
+      const d = new Date(Date.now() - i * 86_400_000).toISOString().slice(0, 10);
+      dailyMap.set(d, { date: d, tokens: 0, requests: 0 });
+    }
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let durationSum = 0;
+    for (const r of this.data.model_usage) {
+      const p = Number(r.promptTokens) || 0;
+      const c = Number(r.completionTokens) || 0;
+      promptTokens += p;
+      completionTokens += c;
+      durationSum += Number(r.durationMs) || 0;
+      const mKey = r.model || "unknown";
+      const cur = byModelMap.get(mKey) || { model: mKey, requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+      cur.requests += 1;
+      cur.promptTokens += p;
+      cur.completionTokens += c;
+      cur.totalTokens += p + c;
+      byModelMap.set(mKey, cur);
+      const day = String(r.created_at || "").slice(0, 10);
+      if (day >= cutoffDate && dailyMap.has(day)) {
+        dailyMap.get(day).tokens += p + c;
+        dailyMap.get(day).requests += 1;
+      }
+    }
+    let toolCalls = 0;
+    let toolErrors = 0;
+    const byToolMap = new Map();
+    for (const r of this.data.tool_usage) {
+      toolCalls += 1;
+      if (!r.ok) toolErrors += 1;
+      const tKey = r.tool || "unknown";
+      const cur = byToolMap.get(tKey) || { tool: tKey, calls: 0, errors: 0, durationSum: 0 };
+      cur.calls += 1;
+      if (!r.ok) cur.errors += 1;
+      cur.durationSum += Number(r.durationMs) || 0;
+      byToolMap.set(tKey, cur);
+    }
+    return {
+      days: windowDays,
+      sessionsCount: this.data.sessions.length,
+      archivedCount: this.data.sessions.filter((s) => Boolean(s.archived)).length,
+      requests: this.data.model_usage.length,
+      promptTokens,
+      completionTokens,
+      totalTokens: promptTokens + completionTokens,
+      avgDurationMs: this.data.model_usage.length ? Math.round(durationSum / this.data.model_usage.length) : 0,
+      toolCalls,
+      toolErrors,
+      byModel: Array.from(byModelMap.values()).sort((a, b) => b.totalTokens - a.totalTokens),
+      byTool: Array.from(byToolMap.values())
+        .map((x) => ({ tool: x.tool, calls: x.calls, errors: x.errors, avgDurationMs: x.calls ? Math.round(x.durationSum / x.calls) : 0 }))
+        .sort((a, b) => b.calls - a.calls),
+      daily: Array.from(dailyMap.values()),
+    };
   }
 
   listSessions({ workspace } = {}) {

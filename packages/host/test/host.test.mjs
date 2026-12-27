@@ -32,8 +32,19 @@ const {
   resolveSafeWorkspacePath,
   fsList,
   fsRead,
+  fsWrite,
+  fsMkdir,
+  fsRename,
+  fsDelete,
+  fsSearch,
   gitStatus,
   gitDiff,
+  gitBranches,
+  gitCheckout,
+  gitStage,
+  gitUnstage,
+  gitCommit,
+  gitLog,
   createPlatformService,
   TerminalManager,
 } = host;
@@ -1300,3 +1311,133 @@ test("TerminalManager: cwd escapes blocked, owner/workspace isolation enforced, 
     cleanupDir(root);
   }
 });
+
+// ---------------------------------------------------------------------------
+// 8. Phase B Local Platform Methods (fs CRUD/search & git branch/stage/commit/log)
+// ---------------------------------------------------------------------------
+
+test("fsWrite/fsMkdir/fsRename/fsDelete/fsSearch enforce workspace containment and handle symlink safety", async () => {
+  const root = makeTempDir();
+  const ws = path.join(root, "ws");
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  fs.writeFileSync(path.join(outside, "secret.txt"), "secret");
+
+  try {
+    // mkdir + write + overwrite=false guard
+    const mk = await fsMkdir({ workspacePath: ws, path: "src/utils" });
+    assert.equal(mk.ok, true);
+    assert.equal(mk.path, "src/utils");
+
+    const w1 = await fsWrite({ workspacePath: ws, path: "src/utils/math.ts", content: "export const x = 1;\n" });
+    assert.equal(w1.ok, true);
+    assert.equal(w1.size, Buffer.byteLength("export const x = 1;\n"));
+
+    await assert.rejects(
+      fsWrite({ workspacePath: ws, path: "src/utils/math.ts", content: "nope", overwrite: false }),
+      (err) => err.code === "EEXIST"
+    );
+
+    // Search excludes node_modules / .git / escaping symlinks
+    fs.mkdirSync(path.join(ws, "node_modules"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "node_modules", "math.js"), "ignored");
+    if (process.platform !== "win32") {
+      fs.symlinkSync(path.join(outside, "secret.txt"), path.join(ws, "escape.txt"));
+    }
+    const found = await fsSearch({ workspacePath: ws, query: "math" });
+    assert.deepEqual(found.entries.map((e) => e.path), ["src/utils/math.ts"]);
+    const foundSecret = await fsSearch({ workspacePath: ws, query: "escape" });
+    assert.equal(foundSecret.entries.length, 0);
+
+    // Rename inside workspace
+    const rn = await fsRename({ workspacePath: ws, from: "src/utils/math.ts", to: "src/utils/calc.ts" });
+    assert.equal(rn.to, "src/utils/calc.ts");
+    assert.equal(fs.existsSync(path.join(ws, "src/utils/calc.ts")), true);
+
+    // Block root delete & traversal
+    await assert.rejects(fsDelete({ workspacePath: ws, path: "." }), (err) => err.code === "INVALID_PATH");
+    await assert.rejects(fsWrite({ workspacePath: ws, path: "../outside/pwn.txt", content: "bad" }), (err) => err.code === "PATH_OUTSIDE_WORKSPACE");
+    await assert.rejects(fsRename({ workspacePath: ws, from: "src/utils/calc.ts", to: "../outside/moved.ts" }), (err) => err.code === "PATH_OUTSIDE_WORKSPACE");
+
+    // Delete file & directory safely
+    await fsDelete({ workspacePath: ws, path: "src/utils/calc.ts" });
+    assert.equal(fs.existsSync(path.join(ws, "src/utils/calc.ts")), false);
+    await fsDelete({ workspacePath: ws, path: "src/utils" });
+    assert.equal(fs.existsSync(path.join(ws, "src/utils")), false);
+  } finally {
+    cleanupDir(root);
+  }
+});
+
+test("gitBranches/gitCheckout/gitStage/gitUnstage/gitCommit/gitLog handle unborn HEAD, validation, and DAG", async () => {
+  const root = makeTempDir();
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (...args) =>
+    execFileSync("git", args, {
+      cwd: repo,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "OpenZCode Test",
+        GIT_AUTHOR_EMAIL: "test@openzcode.local",
+        GIT_COMMITTER_NAME: "OpenZCode Test",
+        GIT_COMMITTER_EMAIL: "test@openzcode.local",
+      },
+      encoding: "utf8",
+    });
+
+  try {
+    git("init", "-b", "main");
+    fs.writeFileSync(path.join(repo, "a.txt"), "hello\n");
+
+    // Unborn HEAD stage & unstage
+    await gitStage({ workspacePath: repo, paths: ["a.txt"] });
+    const st1 = await gitStatus({ workspacePath: repo });
+    assert.equal(st1.files.some((f) => f.path === "a.txt" && f.index === "A"), true);
+
+    await gitUnstage({ workspacePath: repo, paths: ["a.txt"] });
+    const st2 = await gitStatus({ workspacePath: repo });
+    assert.equal(st2.files.some((f) => f.path === "a.txt" && f.untracked), true);
+
+    // Stage all & commit
+    await gitStage({ workspacePath: repo, all: true });
+    const c1 = await gitCommit({ workspacePath: repo, message: "feat: initial" });
+    assert.equal(c1.ok, true);
+    assert.ok(c1.hash);
+
+    // Validation guards
+    await assert.rejects(gitCheckout({ workspacePath: repo, branch: "--evil", create: true }), (err) => err.code === "INVALID_BRANCH");
+    await assert.rejects(gitCheckout({ workspacePath: repo, branch: "bad..name", create: true }), (err) => err.code === "INVALID_BRANCH");
+    await assert.rejects(gitCheckout({ workspacePath: repo, branch: "foo.lock", create: true }), (err) => err.code === "INVALID_BRANCH");
+    await assert.rejects(gitCommit({ workspacePath: repo, message: "   " }), (err) => err.code === "INVALID_MESSAGE");
+
+    // Create branch, commit, inspect branches & log
+    await gitCheckout({ workspacePath: repo, branch: "feat/graph", create: true });
+    fs.writeFileSync(path.join(repo, "b.txt"), "branch\n");
+    await gitStage({ workspacePath: repo, all: true });
+    await gitCommit({ workspacePath: repo, message: "feat: branch commit" });
+
+    const br = await gitBranches({ workspacePath: repo });
+    assert.equal(br.isRepo, true);
+    assert.equal(br.current, "feat/graph");
+    assert.ok(br.branches.some((b) => b.name === "main"));
+    assert.ok(br.branches.some((b) => b.name === "feat/graph" && b.current));
+
+    const logRes = await gitLog({ workspacePath: repo, limit: 10 });
+    assert.equal(logRes.isRepo, true);
+    assert.equal(logRes.commits.length, 2);
+    assert.equal(logRes.commits[0].subject, "feat: branch commit");
+    assert.equal(logRes.commits[0].parents.length, 1);
+
+    // Dispatch through createPlatformService using PLATFORM_METHODS constants
+    const svc = createPlatformService({ workspacePath: repo });
+    const viaRpc = await svc.call(PLATFORM_METHODS.GIT_BRANCHES, {});
+    assert.equal(viaRpc.current, "feat/graph");
+    const viaSearch = await svc.call(PLATFORM_METHODS.FS_SEARCH, { query: "b.txt" });
+    assert.equal(viaSearch.entries.length, 1);
+  } finally {
+    cleanupDir(root);
+  }
+});
+

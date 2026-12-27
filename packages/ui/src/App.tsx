@@ -2,9 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { createOpenZCodeClient, type OpenZCodeClient } from "./transport/client";
 import { resolveWorkspaceSwitch } from "./lib/commands";
 import { LOCAL_PLATFORM_METHODS, TOPICS } from "./lib/shared";
+import { matchesShortcut } from "./lib/shortcuts";
 import { usePlatformStore } from "./store/platform";
 import { useSessionStore } from "./store/session";
-import { useWorkbenchStore } from "./store/workbench";
+import { applyAppearanceToDom, useWorkbenchStore } from "./store/workbench";
 import { TopBar } from "./components/TopBar";
 import { Sidebar } from "./components/Sidebar";
 import { ConversationPane } from "./components/ConversationPane";
@@ -27,6 +28,8 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
   const sidePaneWidth = useWorkbenchStore((s) => s.sidePaneWidth);
   const sidePaneOpen = useWorkbenchStore((s) => s.sidePaneOpen);
   const theme = useWorkbenchStore((s) => s.theme);
+  const uiFontSize = useWorkbenchStore((s) => s.uiFontSize);
+  const codeFontSize = useWorkbenchStore((s) => s.codeFontSize);
   const setSidebarWidth = useWorkbenchStore((s) => s.setSidebarWidth);
   const setSidePaneWidth = useWorkbenchStore((s) => s.setSidePaneWidth);
   const pushToast = useWorkbenchStore((s) => s.pushToast);
@@ -39,6 +42,55 @@ export const App: React.FC<AppProps> = ({ client: injectedClient }) => {
     document.documentElement.classList.remove("theme-zai-dark", "theme-zai-light");
     document.documentElement.classList.add(theme === "light" ? "theme-zai-light" : "theme-zai-dark");
   }, [theme]);
+
+  useEffect(() => {
+    applyAppearanceToDom(uiFontSize, codeFontSize);
+  }, [uiFontSize, codeFontSize]);
+
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      const wb = useWorkbenchStore.getState();
+      const sc = wb.shortcuts;
+      if (ev.key === "Escape" && wb.activeModal) {
+        ev.preventDefault();
+        wb.setActiveModal(null);
+        return;
+      }
+      if (matchesShortcut(ev, sc.commandCenter)) {
+        ev.preventDefault();
+        wb.setActiveModal(wb.activeModal === "commandCenter" ? null : "commandCenter");
+      } else if (matchesShortcut(ev, sc.newTask)) {
+        ev.preventDefault();
+        void useSessionStore.getState().createSession(client);
+      } else if (matchesShortcut(ev, sc.fileSearch)) {
+        ev.preventDefault();
+        wb.requestFileSearchFocus();
+      } else if (matchesShortcut(ev, sc.toggleSidePane)) {
+        ev.preventDefault();
+        wb.toggleSidePane();
+      } else if (matchesShortcut(ev, sc.toggleTerminal)) {
+        ev.preventDefault();
+        wb.setActiveSideTab("terminal");
+      } else if (matchesShortcut(ev, sc.openGitDiff)) {
+        ev.preventDefault();
+        wb.setActiveSideTab("diff");
+      } else if (matchesShortcut(ev, sc.openTrajectory)) {
+        ev.preventDefault();
+        wb.setActiveModal(wb.activeModal === "trajectory" ? null : "trajectory");
+      } else if (matchesShortcut(ev, sc.openUsage)) {
+        ev.preventDefault();
+        wb.openSettingsSection("usage");
+      } else if (matchesShortcut(ev, sc.toggleTheme)) {
+        ev.preventDefault();
+        wb.toggleTheme();
+      } else if (matchesShortcut(ev, sc.openSettings)) {
+        ev.preventDefault();
+        wb.setActiveModal(wb.activeModal === "settings" ? null : "settings");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [client]);
 
   useEffect(() => {
     let cancelled = false;

@@ -619,6 +619,17 @@ function createRemotePlatformService({
           platform: "remote",
         };
       case PLATFORM_METHODS.WORKSPACE_PICK:
+      case LOCAL_PLATFORM_METHODS.FS_WRITE:
+      case LOCAL_PLATFORM_METHODS.FS_MKDIR:
+      case LOCAL_PLATFORM_METHODS.FS_RENAME:
+      case LOCAL_PLATFORM_METHODS.FS_DELETE:
+      case LOCAL_PLATFORM_METHODS.FS_SEARCH:
+      case LOCAL_PLATFORM_METHODS.GIT_BRANCHES:
+      case LOCAL_PLATFORM_METHODS.GIT_CHECKOUT:
+      case LOCAL_PLATFORM_METHODS.GIT_STAGE:
+      case LOCAL_PLATFORM_METHODS.GIT_UNSTAGE:
+      case LOCAL_PLATFORM_METHODS.GIT_COMMIT:
+      case LOCAL_PLATFORM_METHODS.GIT_LOG:
         throw makeCodedError(`Remote platform method not supported: ${method}`, "NOT_SUPPORTED");
       case PLATFORM_METHODS.TERMINAL_CREATE:
         return getTerminalManager().create(params);

@@ -506,6 +506,311 @@ async function gitDiff({
   }
 }
 
+const MAX_FS_WRITE_BYTES = 1024 * 1024;
+const MAX_COMMIT_MSG_LEN = 8192;
+
+function validateRelativeTarget(rootReal, relPath, label = "path") {
+  if (typeof relPath !== "string" || !relPath.trim()) {
+    throw makeCodedError(`${label} must be a non-empty string`, "INVALID_PATH");
+  }
+  const resolved = resolveSafeWorkspacePath(rootReal, relPath);
+  if (toPosixRelPath(rootReal, resolved) === ".") {
+    throw makeCodedError(`Cannot operate on workspace root directly: ${relPath}`, "INVALID_PATH");
+  }
+  return resolved;
+}
+
+function validateGitBranchName(name) {
+  if (typeof name !== "string") {
+    throw makeCodedError("branch name must be a string", "INVALID_BRANCH");
+  }
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.length > 200) {
+    throw makeCodedError("branch name must be 1-200 characters", "INVALID_BRANCH");
+  }
+  if (
+    trimmed.startsWith("-") ||
+    trimmed.startsWith(".") ||
+    trimmed.endsWith(".") ||
+    trimmed.endsWith("/") ||
+    trimmed.endsWith(".lock") ||
+    trimmed.includes("..") ||
+    trimmed.includes("@{") ||
+    /[\s\x00-\x1f\x7f~^:?*[\\]/.test(trimmed)
+  ) {
+    throw makeCodedError(`Invalid git branch name: ${trimmed}`, "INVALID_BRANCH");
+  }
+  return trimmed;
+}
+
+/** Write UTF-8 text file safely inside workspace (atomic temp+rename, max 1 MB). */
+async function fsWrite({ workspacePath, path: relPath, content = "", overwrite = true } = {}) {
+  const rootReal = realpathNearestAncestor(path.resolve(workspacePath || ""));
+  const target = validateRelativeTarget(rootReal, relPath);
+  if (typeof content !== "string") {
+    throw makeCodedError("content must be a string", "INVALID_CONTENT");
+  }
+  const buf = Buffer.from(content, "utf8");
+  if (buf.length > MAX_FS_WRITE_BYTES) {
+    throw makeCodedError(`File exceeds ${MAX_FS_WRITE_BYTES} bytes limit`, "FILE_TOO_LARGE");
+  }
+  if (!overwrite && fs.existsSync(target)) {
+    throw makeCodedError(`File already exists: ${relPath}`, "EEXIST");
+  }
+  const parentDir = path.dirname(target);
+  fs.mkdirSync(parentDir, { recursive: true });
+  const tmpFile = path.join(parentDir, `.openzcode-tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  try {
+    fs.writeFileSync(tmpFile, buf);
+    fs.renameSync(tmpFile, target);
+  } catch (err) {
+    try { fs.unlinkSync(tmpFile); } catch {}
+    throw err;
+  }
+  return { path: toPosixRelPath(rootReal, target), size: buf.length, ok: true };
+}
+
+/** Create directory safely inside workspace. */
+async function fsMkdir({ workspacePath, path: relPath } = {}) {
+  const rootReal = realpathNearestAncestor(path.resolve(workspacePath || ""));
+  const target = validateRelativeTarget(rootReal, relPath);
+  fs.mkdirSync(target, { recursive: true });
+  return { path: toPosixRelPath(rootReal, target), ok: true };
+}
+
+/** Rename/move file or directory safely within workspace bounds. */
+async function fsRename({ workspacePath, from, to } = {}) {
+  const rootReal = realpathNearestAncestor(path.resolve(workspacePath || ""));
+  const src = validateRelativeTarget(rootReal, from, "from");
+  const dst = validateRelativeTarget(rootReal, to, "to");
+  if (!fs.existsSync(src)) {
+    throw makeCodedError(`Source path does not exist: ${from}`, "ENOENT");
+  }
+  if (fs.existsSync(dst)) {
+    throw makeCodedError(`Destination path already exists: ${to}`, "EEXIST");
+  }
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.renameSync(src, dst);
+  return { from: toPosixRelPath(rootReal, src), to: toPosixRelPath(rootReal, dst), ok: true };
+}
+
+/** Delete file, symlink, or directory safely inside workspace (never deletes workspace root). */
+async function fsDelete({ workspacePath, path: relPath } = {}) {
+  const rootReal = realpathNearestAncestor(path.resolve(workspacePath || ""));
+  const target = validateRelativeTarget(rootReal, relPath);
+  let stat;
+  try {
+    stat = fs.lstatSync(target);
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      throw makeCodedError(`Path does not exist: ${relPath}`, "ENOENT");
+    }
+    throw err;
+  }
+  if (stat.isSymbolicLink()) {
+    fs.unlinkSync(target);
+  } else {
+    fs.rmSync(target, { recursive: true, force: false });
+  }
+  return { path: toPosixRelPath(rootReal, target), ok: true };
+}
+
+/** Fast recursive filename search inside workspace respecting exclude dirs and limits. */
+async function fsSearch({
+  workspacePath,
+  query = "",
+  maxResults = 80,
+  exclude = DEFAULT_EXCLUDE_DIRS,
+  includeHidden = false,
+} = {}) {
+  const rootReal = realpathNearestAncestor(path.resolve(workspacePath || ""));
+  const needle = typeof query === "string" ? query.trim().toLowerCase() : "";
+  const limit = Math.max(1, Math.min(Math.floor(Number(maxResults) || 80), 300));
+  const excludeSet = new Set(Array.isArray(exclude) || exclude instanceof Set ? exclude : DEFAULT_EXCLUDE_DIRS);
+  const results = [];
+  const visited = new Set([rootReal]);
+  let scanned = 0;
+  const maxScan = 8_000;
+
+  const walk = (dirPath, depth) => {
+    if (results.length >= limit || scanned >= maxScan || depth > 12) return;
+    let dirents;
+    try { dirents = fs.readdirSync(dirPath, { withFileTypes: true }); } catch { return; }
+    for (const d of dirents) {
+      if (results.length >= limit || scanned >= maxScan) return;
+      if (excludeSet.has(d.name)) continue;
+      if (!includeHidden && d.name.startsWith(".")) continue;
+      const abs = path.join(dirPath, d.name);
+      let real;
+      let stat;
+      try {
+        real = fs.realpathSync(abs);
+        if (!isInsideRoot(rootReal, real)) continue;
+        stat = fs.statSync(real);
+      } catch {
+        continue;
+      }
+      scanned += 1;
+      const rel = toPosixRelPath(rootReal, abs);
+      if (stat.isDirectory()) {
+        if (!visited.has(real)) {
+          visited.add(real);
+          walk(abs, depth + 1);
+        }
+      } else if (stat.isFile()) {
+        if (!needle || rel.toLowerCase().includes(needle)) {
+          results.push({ name: d.name, path: rel, type: "file", size: stat.size });
+        }
+      }
+    }
+  };
+  walk(rootReal, 0);
+  return { query: needle, entries: results, truncated: scanned >= maxScan || results.length >= limit };
+}
+
+/** List local git branches and current active branch. */
+async function gitBranches({ workspacePath, timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
+  const rootReal = realpathNearestAncestor(path.resolve(workspacePath || ""));
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["for-each-ref", "--format=%(HEAD)\x1f%(refname:short)\x1f%(objectname:short)\x1f%(upstream:short)", "refs/heads"],
+      { cwd: rootReal, encoding: "utf8", timeout: timeoutMs }
+    );
+    const branches = [];
+    let current = null;
+    for (const line of String(stdout || "").split(/\r?\n/)) {
+      if (!line) continue;
+      const [head, name, shortHash, upstream] = line.split("\x1f");
+      const isCurrent = head === "*";
+      if (isCurrent) current = name;
+      branches.push({ name, shortHash: shortHash || "", upstream: upstream || null, current: isCurrent });
+    }
+    if (!current) {
+      try {
+        const res = await execFileAsync("git", ["symbolic-ref", "--short", "HEAD"], {
+          cwd: rootReal, encoding: "utf8", timeout: timeoutMs,
+        });
+        current = res.stdout.trim() || null;
+      } catch {
+        current = "HEAD";
+      }
+    }
+    return { isRepo: true, current, branches };
+  } catch (err) {
+    if (isNotGitRepoError(err)) {
+      return { isRepo: false, current: null, branches: [] };
+    }
+    throw err;
+  }
+}
+
+/** Checkout an existing local branch or create and switch to a new branch. */
+async function gitCheckout({ workspacePath, branch, create = false, timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
+  const rootReal = realpathNearestAncestor(path.resolve(workspacePath || ""));
+  const safeBranch = validateGitBranchName(branch);
+  const args = create ? ["checkout", "-b", safeBranch] : ["checkout", safeBranch, "--"];
+  await execFileAsync("git", args, { cwd: rootReal, encoding: "utf8", timeout: timeoutMs });
+  return { branch: safeBranch, created: Boolean(create), ok: true };
+}
+
+function resolveGitPaths(rootReal, paths) {
+  if (!Array.isArray(paths) || paths.length === 0) {
+    throw makeCodedError("paths must be a non-empty array", "INVALID_PATH");
+  }
+  return paths.map((p) => {
+    const safe = validateRelativeTarget(rootReal, String(p));
+    return toPosixRelPath(rootReal, safe);
+  });
+}
+
+/** Stage selected workspace files or all changes (`all: true`). */
+async function gitStage({ workspacePath, paths, all = false, timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
+  const rootReal = realpathNearestAncestor(path.resolve(workspacePath || ""));
+  const args = all ? ["add", "-A"] : ["add", "--", ...resolveGitPaths(rootReal, paths)];
+  await execFileAsync("git", args, { cwd: rootReal, encoding: "utf8", timeout: timeoutMs });
+  return { ok: true, all: Boolean(all) };
+}
+
+/** Unstage selected files or all staged files (handles unborn HEAD safely). */
+async function gitUnstage({ workspacePath, paths, all = false, timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
+  const rootReal = realpathNearestAncestor(path.resolve(workspacePath || ""));
+  let hasHead = true;
+  try {
+    await execFileAsync("git", ["rev-parse", "--verify", "HEAD"], {
+      cwd: rootReal, encoding: "utf8", timeout: timeoutMs,
+    });
+  } catch {
+    hasHead = false;
+  }
+  let args;
+  if (all) {
+    args = hasHead ? ["reset", "HEAD"] : ["rm", "-r", "--cached", "--", "."];
+  } else {
+    const safePaths = resolveGitPaths(rootReal, paths);
+    args = hasHead ? ["reset", "HEAD", "--", ...safePaths] : ["rm", "-r", "--cached", "--", ...safePaths];
+  }
+  await execFileAsync("git", args, { cwd: rootReal, encoding: "utf8", timeout: timeoutMs });
+  return { ok: true, all: Boolean(all) };
+}
+
+/** Create a git commit using argv-safe `execFile` (never invokes a shell). */
+async function gitCommit({ workspacePath, message, timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
+  const rootReal = realpathNearestAncestor(path.resolve(workspacePath || ""));
+  const msg = typeof message === "string" ? message.trim() : "";
+  if (!msg) throw makeCodedError("Commit message cannot be empty", "INVALID_MESSAGE");
+  if (msg.includes("\0")) throw makeCodedError("Commit message cannot contain null bytes", "INVALID_MESSAGE");
+  if (msg.length > MAX_COMMIT_MSG_LEN) {
+    throw makeCodedError(`Commit message exceeds ${MAX_COMMIT_MSG_LEN} characters`, "INVALID_MESSAGE");
+  }
+  const { stdout } = await execFileAsync("git", ["commit", "-m", msg], {
+    cwd: rootReal, encoding: "utf8", timeout: timeoutMs,
+  });
+  let shortHash = null;
+  try {
+    const rev = await execFileAsync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: rootReal, encoding: "utf8", timeout: timeoutMs,
+    });
+    shortHash = rev.stdout.trim() || null;
+  } catch {}
+  return { ok: true, hash: shortHash, summary: String(stdout || "").trim().slice(0, 400) };
+}
+
+/** Fetch recent git commit DAG entries for lightweight Git Graph rendering. */
+async function gitLog({ workspacePath, limit = 40, timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
+  const rootReal = realpathNearestAncestor(path.resolve(workspacePath || ""));
+  const maxCount = Math.max(1, Math.min(Math.floor(Number(limit) || 40), 100));
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["log", "-n", String(maxCount), "--all", "--decorate=short", "--format=%H\x1f%h\x1f%P\x1f%an\x1f%ar\x1f%D\x1f%s\x1e"],
+      { cwd: rootReal, encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: timeoutMs }
+    );
+    const commits = [];
+    for (const rawRec of String(stdout || "").split("\x1e")) {
+      const rec = rawRec.replace(/^\r?\n+/, "");
+      if (!rec) continue;
+      const [hash, shortHash, parentsRaw, author, relativeDate, refsRaw, subject] = rec.split("\x1f");
+      if (!hash) continue;
+      commits.push({
+        hash,
+        shortHash: shortHash || hash.slice(0, 7),
+        parents: parentsRaw ? parentsRaw.trim().split(/\s+/).filter(Boolean) : [],
+        author: author || "",
+        relativeDate: relativeDate || "",
+        refs: refsRaw ? refsRaw.split(",").map((r) => r.trim()).filter(Boolean) : [],
+        subject: subject || "",
+      });
+    }
+    return { isRepo: true, commits };
+  } catch (err) {
+    if (isNotGitRepoError(err) || /does not have any commits yet/i.test(String(err?.stderr || err?.message || ""))) {
+      return { isRepo: !isNotGitRepoError(err), commits: [] };
+    }
+    throw err;
+  }
+}
+
 /**
  * Create a local ADE IPlatformService dispatcher adhering to `@openzcode/shared` `PLATFORM_METHODS`.
  * When `workspacePath` is provided, it is authoritative and cannot be overridden by request params.
@@ -574,6 +879,37 @@ function createPlatformService({
           workspacePath: resolveWs(params),
         });
 
+      case LOCAL_PLATFORM_METHODS.FS_WRITE:
+        return fsWrite({
+          ...params,
+          workspacePath: resolveWs(params),
+        });
+
+      case LOCAL_PLATFORM_METHODS.FS_MKDIR:
+        return fsMkdir({
+          ...params,
+          workspacePath: resolveWs(params),
+        });
+
+      case LOCAL_PLATFORM_METHODS.FS_RENAME:
+        return fsRename({
+          ...params,
+          workspacePath: resolveWs(params),
+        });
+
+      case LOCAL_PLATFORM_METHODS.FS_DELETE:
+        return fsDelete({
+          ...params,
+          workspacePath: resolveWs(params),
+        });
+
+      case LOCAL_PLATFORM_METHODS.FS_SEARCH:
+        return fsSearch({
+          exclude: excludeDirs,
+          ...params,
+          workspacePath: resolveWs(params),
+        });
+
       case PLATFORM_METHODS.GIT_STATUS:
         return gitStatus({
           ...params,
@@ -582,6 +918,42 @@ function createPlatformService({
 
       case PLATFORM_METHODS.GIT_DIFF:
         return gitDiff({
+          ...params,
+          workspacePath: resolveWs(params),
+        });
+
+      case LOCAL_PLATFORM_METHODS.GIT_BRANCHES:
+        return gitBranches({
+          ...params,
+          workspacePath: resolveWs(params),
+        });
+
+      case LOCAL_PLATFORM_METHODS.GIT_CHECKOUT:
+        return gitCheckout({
+          ...params,
+          workspacePath: resolveWs(params),
+        });
+
+      case LOCAL_PLATFORM_METHODS.GIT_STAGE:
+        return gitStage({
+          ...params,
+          workspacePath: resolveWs(params),
+        });
+
+      case LOCAL_PLATFORM_METHODS.GIT_UNSTAGE:
+        return gitUnstage({
+          ...params,
+          workspacePath: resolveWs(params),
+        });
+
+      case LOCAL_PLATFORM_METHODS.GIT_COMMIT:
+        return gitCommit({
+          ...params,
+          workspacePath: resolveWs(params),
+        });
+
+      case LOCAL_PLATFORM_METHODS.GIT_LOG:
+        return gitLog({
           ...params,
           workspacePath: resolveWs(params),
         });
@@ -671,8 +1043,19 @@ function createPlatformService({
     call,
     fsList: (params = {}) => call(PLATFORM_METHODS.FS_LIST, params),
     fsRead: (params = {}) => call(PLATFORM_METHODS.FS_READ, params),
+    fsWrite: (params = {}) => call(LOCAL_PLATFORM_METHODS.FS_WRITE, params),
+    fsMkdir: (params = {}) => call(LOCAL_PLATFORM_METHODS.FS_MKDIR, params),
+    fsRename: (params = {}) => call(LOCAL_PLATFORM_METHODS.FS_RENAME, params),
+    fsDelete: (params = {}) => call(LOCAL_PLATFORM_METHODS.FS_DELETE, params),
+    fsSearch: (params = {}) => call(LOCAL_PLATFORM_METHODS.FS_SEARCH, params),
     gitStatus: (params = {}) => call(PLATFORM_METHODS.GIT_STATUS, params),
     gitDiff: (params = {}) => call(PLATFORM_METHODS.GIT_DIFF, params),
+    gitBranches: (params = {}) => call(LOCAL_PLATFORM_METHODS.GIT_BRANCHES, params),
+    gitCheckout: (params = {}) => call(LOCAL_PLATFORM_METHODS.GIT_CHECKOUT, params),
+    gitStage: (params = {}) => call(LOCAL_PLATFORM_METHODS.GIT_STAGE, params),
+    gitUnstage: (params = {}) => call(LOCAL_PLATFORM_METHODS.GIT_UNSTAGE, params),
+    gitCommit: (params = {}) => call(LOCAL_PLATFORM_METHODS.GIT_COMMIT, params),
+    gitLog: (params = {}) => call(LOCAL_PLATFORM_METHODS.GIT_LOG, params),
     resolveSafeWorkspacePath: (relPath) => resolveSafeWorkspacePath(resolveWs({}), relPath),
     dispose,
   };
@@ -684,9 +1067,21 @@ module.exports = {
   DEFAULT_FS_LIST_MAX_ENTRIES,
   DEFAULT_MAX_BYTES,
   resolveSafeWorkspacePath,
+  validateGitBranchName,
   fsList,
   fsRead,
+  fsWrite,
+  fsMkdir,
+  fsRename,
+  fsDelete,
+  fsSearch,
   gitStatus,
   gitDiff,
+  gitBranches,
+  gitCheckout,
+  gitStage,
+  gitUnstage,
+  gitCommit,
+  gitLog,
   createPlatformService,
 };

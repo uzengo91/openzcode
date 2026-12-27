@@ -133,6 +133,18 @@
   --color-code-bg: #161616;
   --color-markdown-inline-code: #363636;
 
+  /* ZCode v4.2 trajectory & usage heatmap tokens (Zai Dark) */
+  --color-trajectory-user: #60a5fa;
+  --color-trajectory-assistant: #2dd4bf;
+  --color-trajectory-reasoning: #a78bfa;
+  --color-trajectory-tool-call: #f59e0b;
+  --color-trajectory-tool-result: #38bdf8;
+  --color-usage-heatmap-0: var(--color-surface);
+  --color-usage-heatmap-1: color-mix(in srgb, #4099ff 24%, var(--color-surface));
+  --color-usage-heatmap-2: color-mix(in srgb, #4099ff 46%, var(--color-surface));
+  --color-usage-heatmap-3: color-mix(in srgb, #4099ff 72%, var(--color-surface));
+  --color-usage-heatmap-4: #80beff;
+
   /* Backward-compatible semantic aliases used across OpenZCode tabs/modals */
   --bg: var(--color-background);
   --bg-panel: var(--color-panel);
@@ -280,6 +292,18 @@
   --color-terminal-prompt: #1e8a3e;
   --color-code-bg: #f5f5f5;
   --color-markdown-inline-code: #e6e6e6;
+
+  /* ZCode v4.2 trajectory & usage heatmap tokens (Zai Light) */
+  --color-trajectory-user: #2563eb;
+  --color-trajectory-assistant: #0f766e;
+  --color-trajectory-reasoning: #7c3aed;
+  --color-trajectory-tool-call: #d97706;
+  --color-trajectory-tool-result: #0284c7;
+  --color-usage-heatmap-0: var(--color-surface);
+  --color-usage-heatmap-1: color-mix(in srgb, #0b7fff 18%, var(--color-surface));
+  --color-usage-heatmap-2: color-mix(in srgb, #0b7fff 38%, var(--color-surface));
+  --color-usage-heatmap-3: color-mix(in srgb, #0b7fff 66%, var(--color-surface));
+  --color-usage-heatmap-4: #0066dd;
 
   /* Backward-compatible semantic aliases */
   --bg: var(--color-background);

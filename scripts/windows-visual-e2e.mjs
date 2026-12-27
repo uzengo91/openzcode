@@ -340,7 +340,19 @@ async function testWebAde() {
     const diffText = (await page.locator(".side-tab-body").textContent()) || "";
     const diffOk = diffText.includes("main") && diffText.includes("app.ts");
     recordCheck("Web ADE Git Diff tab shows repo changes", diffOk, diffOk ? "branch main + app.ts visible" : diffText.slice(0, 120));
-    await saveShot(page, "03-web-git-diff.png", "Web ADE Git Diff tab (branch main, modified app.ts, untracked notes.txt)");
+    await saveShot(page, "03-web-git-diff.png", "Web ADE Git Diff tab (branch switcher, stage/commit, modified app.ts, untracked notes.txt)");
+
+    // Git Graph sub-tab
+    const graphTabBtn = page.locator('[data-testid="git-graph-tab-btn"]').first();
+    let graphOk = false;
+    if (await graphTabBtn.count()) {
+      await graphTabBtn.click();
+      await page.waitForTimeout(800);
+      const graphText = (await page.locator('[data-testid="git-graph-view"]').textContent().catch(() => "")) || "";
+      graphOk = graphText.includes("initial demo repo");
+    }
+    recordCheck("Web ADE Git Graph view renders commits", graphOk, graphOk ? "DAG commit visible" : "missing commit");
+    await saveShot(page, "03b-web-git-graph.png", "Web ADE SVG Git Graph commit history");
 
     // Terminal tab: spawn live Windows shell and run echo command
     await page.getByRole("tab", { name: /Terminal/i }).click();
@@ -376,7 +388,7 @@ async function testWebAde() {
     }
     await saveShot(page, "04-web-terminal-win.png", "Web ADE live Windows terminal output");
 
-    // Settings modal (+ Wave 2 checks: Remote Workspaces, Bot Channels, Update Check)
+    // Two-column ZCode Settings modal (left nav across Appearance, Shortcuts, Usage, Remote, Channels, Updates)
     const remoteBeforeModal = await page.locator('[data-testid="remote-workspaces-btn"]').count();
 
     const settingsBtn = page.locator('button[title="设置"], .sidebar button:has-text("设置")').first();
@@ -384,12 +396,39 @@ async function testWebAde() {
       await settingsBtn.click();
       await page.waitForTimeout(900);
     }
-    const modalRoot = page.locator(".modal-backdrop, .modal-dialog, .modal, .modal-card").first();
+    const modalRoot = page.locator('[data-testid="settings-modal"], .modal-dialog').first();
     const modalVisible = (await modalRoot.count()) > 0;
-    recordCheck("Web ADE Settings modal opens", modalVisible, modalVisible ? "visible" : "not found");
-    await saveShot(page, "05-web-settings-modal.png", "Web ADE Settings modal (Providers, 4 modes, MCP, Skills, Sandbox)");
+    recordCheck("Web ADE Settings modal opens", modalVisible, modalVisible ? "two-column nav visible" : "not found");
+    await saveShot(page, "05-web-settings-modal.png", "Web ADE ZCode two-column Settings modal (left nav + Appearance/Providers)");
 
     if (modalVisible) {
+      // Usage Stats section
+      const usageNav = modalRoot.locator('[data-testid="settings-nav-usage"]').first();
+      let hasUsage = false;
+      if (await usageNav.count()) {
+        await usageNav.click();
+        await page.waitForTimeout(700);
+        hasUsage = (await modalRoot.locator('[data-testid="settings-usage-section"]').count()) > 0;
+      }
+      recordCheck("Web ADE Settings Usage Stats dashboard visible", hasUsage, hasUsage ? "visible" : "not found");
+      await saveShot(page, "05c-web-usage-stats.png", "Web ADE Usage Stats KPI & 28-day heatmap dashboard");
+
+      // Shortcuts section
+      const shortcutsNav = modalRoot.locator('[data-testid="settings-nav-shortcuts"]').first();
+      let hasShortcuts = false;
+      if (await shortcutsNav.count()) {
+        await shortcutsNav.click();
+        await page.waitForTimeout(300);
+        hasShortcuts = (await modalRoot.locator('[data-testid="settings-shortcuts-section"]').count()) > 0;
+      }
+      recordCheck("Web ADE Settings Shortcuts section visible", hasShortcuts, hasShortcuts ? "visible" : "not found");
+
+      // Remote section
+      const remoteNav = modalRoot.locator('[data-testid="settings-nav-remote"]').first();
+      if (await remoteNav.count()) {
+        await remoteNav.click();
+        await page.waitForTimeout(300);
+      }
       const remoteInModal = await modalRoot.locator('[data-testid="settings-remote-section"]').count();
       const hasRemote = remoteBeforeModal > 0 && remoteInModal > 0;
       recordCheck(
@@ -398,6 +437,12 @@ async function testWebAde() {
         `sidebar=${remoteBeforeModal}, settings=${remoteInModal}`
       );
 
+      // Channels section
+      const channelsNav = modalRoot.locator('[data-testid="settings-nav-channels"]').first();
+      if (await channelsNav.count()) {
+        await channelsNav.click();
+        await page.waitForTimeout(600);
+      }
       const channelsSection = modalRoot.locator('[data-testid="settings-channels-section"]').first();
       const hasChannels = (await channelsSection.count()) > 0;
       recordCheck(
@@ -406,6 +451,18 @@ async function testWebAde() {
         hasChannels ? "visible" : "not found"
       );
 
+      await saveShot(
+        page,
+        "05b-web-settings-channels-update.png",
+        "Web ADE Settings modal (Bot Channels left-nav view)"
+      );
+
+      // Updates section
+      const updatesNav = modalRoot.locator('[data-testid="settings-nav-updates"]').first();
+      if (await updatesNav.count()) {
+        await updatesNav.click();
+        await page.waitForTimeout(400);
+      }
       const updateBtn = modalRoot.locator('[data-testid="check-update-btn"]').first();
       const hasUpdateBtn = (await updateBtn.count()) > 0;
       recordCheck(
@@ -413,26 +470,27 @@ async function testWebAde() {
         hasUpdateBtn,
         hasUpdateBtn ? "visible" : "not found"
       );
-
-      if (hasChannels) {
-        await channelsSection.evaluate((el) => el.scrollIntoView({ block: "start" })).catch(() => {});
-        await page.waitForTimeout(200);
-      } else if (hasUpdateBtn) {
-        await updateBtn.scrollIntoViewIfNeeded().catch(() => {});
-        await page.waitForTimeout(200);
-      }
-
-      await saveShot(
-        page,
-        "05b-web-settings-channels-update.png",
-        "Web ADE Settings modal (Bot Channels & Update Check)"
-      );
     }
 
     await page.keyboard.press("Escape");
     const closeBtn = page.locator(".modal-head button").last();
     if (await closeBtn.count()) await closeBtn.click().catch(() => {});
     await page.waitForTimeout(400);
+
+    // Command Center (Cmd/Ctrl+K)
+    const cmdTrigger = page.locator('[data-testid="command-center-trigger"]').first();
+    let cmdVisible = false;
+    if (await cmdTrigger.count()) {
+      await cmdTrigger.click();
+      await page.waitForTimeout(500);
+      cmdVisible = (await page.locator('[data-testid="command-center-modal"]').count()) > 0;
+    }
+    recordCheck("Web ADE Command Center opens", cmdVisible, cmdVisible ? "visible" : "not found");
+    if (cmdVisible) {
+      await saveShot(page, "05d-web-command-center.png", "Web ADE Command Center (Ctrl/Cmd+K)");
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(300);
+    }
 
     // New session + mode switch + effort switch + Light theme
     const newTaskBtn = page.locator("button", { hasText: "新建任务" }).first();
@@ -513,6 +571,8 @@ async function testElectronDesktop() {
       }
       try { out.fsListCount = (await window.openzcode.invoke("fs/list", { path: "." })).entries?.length ?? 0; } catch (e) { out.fsListErr = String(e); }
       try { out.gitStatus = await window.openzcode.invoke("git/status"); } catch (e) { out.gitStatusErr = String(e); }
+      try { out.gitBranches = await window.openzcode.invoke("git/branches"); } catch (e) { out.gitBranchesErr = String(e); }
+      try { out.gitLog = await window.openzcode.invoke("git/log", { limit: 10 }); } catch (e) { out.gitLogErr = String(e); }
       try { out.sandboxStatus = await window.openzcode.invoke("sandbox/status"); } catch (e) { out.sandboxErr = String(e); }
       try { out.checkUpdate = await window.openzcode.invoke("app/checkUpdate"); } catch (e) { out.updateErr = String(e); }
       return out;
@@ -521,6 +581,8 @@ async function testElectronDesktop() {
     recordCheck("Electron IPC app/state engineReady", Boolean(ipcResults.appState?.engineReady), JSON.stringify(ipcResults.appState));
     recordCheck("Electron IPC fs/list", (ipcResults.fsListCount || 0) >= 3, `entries=${ipcResults.fsListCount}`);
     recordCheck("Electron IPC git/status", Boolean(ipcResults.gitStatus?.isRepo), `branch=${ipcResults.gitStatus?.branch}`);
+    recordCheck("Electron IPC git/branches", Boolean(ipcResults.gitBranches?.isRepo && ipcResults.gitBranches?.current), `current=${ipcResults.gitBranches?.current}`);
+    recordCheck("Electron IPC git/log", Boolean(ipcResults.gitLog?.isRepo && (ipcResults.gitLog?.commits?.length || 0) >= 1), `commits=${ipcResults.gitLog?.commits?.length ?? 0}`);
     recordCheck("Electron IPC sandbox/status", Boolean(ipcResults.sandboxStatus?.platform), JSON.stringify(ipcResults.sandboxStatus));
     recordCheck("Electron IPC app/checkUpdate", typeof ipcResults.checkUpdate?.updateAvailable === "boolean", `latest=${ipcResults.checkUpdate?.latestVersion || ipcResults.checkUpdate?.error || "n/a"}`);
 

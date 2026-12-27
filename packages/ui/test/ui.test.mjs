@@ -37,6 +37,7 @@ before(async () => {
     export * from ${JSON.stringify(path.join(pkgRoot, "src/lib/diff.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/lib/commands.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/lib/controls.ts"))};
+    export * from ${JSON.stringify(path.join(pkgRoot, "src/lib/shortcuts.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/store/platform.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/store/session.ts"))};
     export * from ${JSON.stringify(path.join(pkgRoot, "src/store/remote.ts"))};
@@ -1064,3 +1065,138 @@ describe("bot channels status/pairing & desktop update checks", () => {
   });
 });
 
+describe("Phase B: shortcuts & workbench/session/platform parity", () => {
+  it("normalizes, matches, and formats customizable shortcuts", () => {
+    const defaults = uiMod.getDefaultShortcutMap();
+    assert.equal(defaults.commandCenter, "Mod+K");
+    assert.equal(uiMod.formatShortcutLabel("Mod+Shift+G", true), "⌘⇧G");
+    assert.equal(uiMod.formatShortcutLabel("Mod+Shift+G", false), "Ctrl+Shift+G");
+
+    assert.equal(
+      uiMod.normalizeKeyEventBinding({
+        key: "k",
+        metaKey: false,
+        ctrlKey: true,
+        altKey: false,
+        shiftKey: false,
+      }),
+      "Mod+K"
+    );
+    assert.equal(
+      uiMod.normalizeKeyEventBinding({
+        key: "Control",
+        metaKey: false,
+        ctrlKey: true,
+        altKey: false,
+        shiftKey: false,
+      }),
+      null
+    );
+    assert.equal(
+      uiMod.matchesShortcut(
+        { key: "g", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true },
+        "Mod+Shift+G"
+      ),
+      true
+    );
+    assert.equal(
+      uiMod.matchesShortcut(
+        { key: "g", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false },
+        "Mod+Shift+G"
+      ),
+      false
+    );
+  });
+
+  it("dispatches Phase B platform actions strictly via LOCAL_PLATFORM_METHODS", async () => {
+    const calls = [];
+    const fakeClient = {
+      invoke: async (method, params) => {
+        calls.push({ method, params });
+        if (method === shared.LOCAL_PLATFORM_METHODS.FS_SEARCH) {
+          return { entries: [{ name: "a.ts", path: "src/a.ts", type: "file", size: 12 }] };
+        }
+        if (method === shared.LOCAL_PLATFORM_METHODS.GIT_BRANCHES) {
+          return { isRepo: true, current: "main", branches: [{ name: "main", shortHash: "abc1234", current: true }] };
+        }
+        if (method === shared.LOCAL_PLATFORM_METHODS.GIT_LOG) {
+          return { isRepo: true, commits: [{ hash: "111", shortHash: "111", parents: [], author: "dev", relativeDate: "now", refs: [], subject: "init" }] };
+        }
+        if (method === shared.LOCAL_PLATFORM_METHODS.GIT_COMMIT) {
+          return { ok: true, hash: "222", summary: "ok" };
+        }
+        if (method === shared.LOCAL_PLATFORM_METHODS.GIT_STATUS) {
+          return { isRepo: true, branch: "main", ahead: 0, behind: 0, files: [] };
+        }
+        if (method === shared.LOCAL_PLATFORM_METHODS.GIT_DIFF) {
+          return { isRepo: true, staged: false, path: null, diff: "", truncated: false };
+        }
+        return { ok: true };
+      },
+    };
+
+    const store = uiMod.usePlatformStore;
+    const found = await store.getState().searchFiles(fakeClient, "a.ts");
+    assert.equal(found.length, 1);
+    assert.equal(found[0].path, "src/a.ts");
+
+    await store.getState().refreshBranches(fakeClient);
+    assert.equal(store.getState().gitCurrentBranch, "main");
+    await store.getState().refreshGitLog(fakeClient, 20);
+    assert.equal(store.getState().gitCommits.length, 1);
+    const commitRes = await store.getState().commitChanges(fakeClient, "feat: demo");
+    assert.equal(commitRes.hash, "222");
+
+    assert.ok(calls.some((c) => c.method === shared.LOCAL_PLATFORM_METHODS.FS_SEARCH));
+    assert.ok(calls.some((c) => c.method === shared.LOCAL_PLATFORM_METHODS.GIT_BRANCHES));
+    assert.ok(calls.some((c) => c.method === shared.LOCAL_PLATFORM_METHODS.GIT_LOG));
+    assert.ok(calls.some((c) => c.method === shared.LOCAL_PLATFORM_METHODS.GIT_COMMIT));
+  });
+
+  it("updates sessions state on rename/archive/deleteArchived and fetches usageStats/inputHistory", async () => {
+    const store = uiMod.useSessionStore;
+    store.setState({
+      workspace: "/ws/demo",
+      sessions: [
+        { id: "s1", title: "Old Title", workspace: "/ws/demo", archived: false },
+        { id: "s2", title: "Keep Me", workspace: "/ws/demo", archived: false },
+      ],
+    });
+    const fakeClient = {
+      invoke: async (method, params) => {
+        if (method === "session/rename") {
+          return { id: params.sessionId, title: params.title, workspace: "/ws/demo", archived: false };
+        }
+        if (method === "session/archive") {
+          return { id: params.sessionId, title: "Renamed", workspace: "/ws/demo", archived: params.archived };
+        }
+        if (method === "session/deleteArchived") {
+          return { deleted: 1 };
+        }
+        if (method === "session/inputHistory") {
+          return { history: ["second", "first"] };
+        }
+        if (method === "usage/stats") {
+          return { days: 28, sessionsCount: 2, archivedCount: 0, requests: 3, promptTokens: 10, completionTokens: 20, totalTokens: 30, avgDurationMs: 50, toolCalls: 1, toolErrors: 0, byModel: [], byTool: [], daily: [] };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+
+    await store.getState().renameSession(fakeClient, "s1", "Renamed");
+    assert.equal(store.getState().sessions.find((s) => s.id === "s1").title, "Renamed");
+
+    await store.getState().archiveSession(fakeClient, "s1", true);
+    assert.equal(store.getState().sessions.find((s) => s.id === "s1").archived, true);
+
+    const deletedCount = await store.getState().deleteArchivedSessions(fakeClient);
+    assert.equal(deletedCount, 1);
+    assert.deepEqual(store.getState().sessions.map((s) => s.id), ["s2"]);
+
+    const hist = await store.getState().fetchInputHistory(fakeClient, "s2");
+    assert.deepEqual(hist, ["second", "first"]);
+
+    const stats = await store.getState().fetchUsageStats(fakeClient, 28);
+    assert.equal(stats.totalTokens, 30);
+  });
+});

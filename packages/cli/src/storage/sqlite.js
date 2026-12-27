@@ -49,22 +49,120 @@ class SqliteStorage {
     this.db.exec("PRAGMA journal_mode = WAL");
     this.db.exec("PRAGMA busy_timeout = 5000");
     for (const ddl of MIGRATIONS) this.db.exec(ddl);
+    const cols = this.db.prepare("PRAGMA table_info(session)").all();
+    if (!cols.some((c) => c.name === "archived")) {
+      this.db.exec("ALTER TABLE session ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
   createSession({ title = "新会话", workspace, model = null, parentId = null }) {
-    const s = { id: id("sess"), title, workspace, model, parent_id: parentId, created_at: now(), updated_at: now() };
+    const s = { id: id("sess"), title, workspace, model, parent_id: parentId, archived: 0, created_at: now(), updated_at: now() };
     this.db.prepare(
-      "INSERT INTO session (id, title, workspace, model, parent_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?)"
-    ).run(s.id, s.title, s.workspace, s.model, s.parent_id, s.created_at, s.updated_at);
+      "INSERT INTO session (id, title, workspace, model, parent_id, archived, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)"
+    ).run(s.id, s.title, s.workspace, s.model, s.parent_id, 0, s.created_at, s.updated_at);
     return s;
   }
 
-  touchSession(sessionId, { title, model } = {}) {
+  touchSession(sessionId, { title, model, archived } = {}) {
     const sets = ["updated_at = ?"]; const args = [now()];
     if (title !== undefined) { sets.push("title = ?"); args.push(title); }
     if (model !== undefined) { sets.push("model = ?"); args.push(model); }
+    if (archived !== undefined) { sets.push("archived = ?"); args.push(archived ? 1 : 0); }
     args.push(sessionId);
     this.db.prepare(`UPDATE session SET ${sets.join(", ")} WHERE id = ?`).run(...args);
+  }
+
+  archiveSession(sessionId, archived = true) {
+    this.touchSession(sessionId, { archived: Boolean(archived) });
+    return this.getSession(sessionId);
+  }
+
+  deleteArchivedSessions({ workspace } = {}) {
+    const rows = workspace
+      ? this.db.prepare("SELECT id FROM session WHERE archived = 1 AND workspace = ?").all(workspace)
+      : this.db.prepare("SELECT id FROM session WHERE archived = 1").all();
+    let deleted = 0;
+    for (const row of rows) {
+      this.deleteSession(row.id);
+      deleted += 1;
+    }
+    return { deleted };
+  }
+
+  getUsageStats({ days = 28 } = {}) {
+    const windowDays = Math.max(7, Math.min(Math.floor(Number(days) || 28), 90));
+    const cutoffMs = Date.now() - (windowDays - 1) * 86_400_000;
+    const cutoffDate = new Date(cutoffMs).toISOString().slice(0, 10);
+
+    const modelRows = this.db.prepare("SELECT model, prompt_tokens, completion_tokens, duration_ms, created_at FROM model_usage").all();
+    const toolRows = this.db.prepare("SELECT tool, ok, duration_ms, created_at FROM tool_usage").all();
+    const sessionRow = this.db.prepare("SELECT COUNT(*) AS total, SUM(CASE WHEN archived = 1 THEN 1 ELSE 0 END) AS archived FROM session").get() || {};
+
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let durationSum = 0;
+    const byModelMap = new Map();
+    const dailyMap = new Map();
+
+    for (let i = windowDays - 1; i >= 0; i -= 1) {
+      const d = new Date(Date.now() - i * 86_400_000).toISOString().slice(0, 10);
+      dailyMap.set(d, { date: d, tokens: 0, requests: 0 });
+    }
+
+    for (const r of modelRows) {
+      const p = Number(r.prompt_tokens) || 0;
+      const c = Number(r.completion_tokens) || 0;
+      const dur = Number(r.duration_ms) || 0;
+      promptTokens += p;
+      completionTokens += c;
+      durationSum += dur;
+      const mKey = r.model || "unknown";
+      const cur = byModelMap.get(mKey) || { model: mKey, requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+      cur.requests += 1;
+      cur.promptTokens += p;
+      cur.completionTokens += c;
+      cur.totalTokens += p + c;
+      byModelMap.set(mKey, cur);
+      const day = String(r.created_at || "").slice(0, 10);
+      if (day >= cutoffDate && dailyMap.has(day)) {
+        const entry = dailyMap.get(day);
+        entry.tokens += p + c;
+        entry.requests += 1;
+      }
+    }
+
+    let toolCalls = 0;
+    let toolErrors = 0;
+    const byToolMap = new Map();
+    for (const r of toolRows) {
+      toolCalls += 1;
+      const ok = Boolean(r.ok);
+      if (!ok) toolErrors += 1;
+      const tKey = r.tool || "unknown";
+      const cur = byToolMap.get(tKey) || { tool: tKey, calls: 0, errors: 0, durationSum: 0 };
+      cur.calls += 1;
+      if (!ok) cur.errors += 1;
+      cur.durationSum += Number(r.duration_ms) || 0;
+      byToolMap.set(tKey, cur);
+    }
+
+    return {
+      days: windowDays,
+      sessionsCount: Number(sessionRow.total) || 0,
+      archivedCount: Number(sessionRow.archived) || 0,
+      requests: modelRows.length,
+      promptTokens,
+      completionTokens,
+      totalTokens: promptTokens + completionTokens,
+      avgDurationMs: modelRows.length ? Math.round(durationSum / modelRows.length) : 0,
+      toolCalls,
+      toolErrors,
+      byModel: Array.from(byModelMap.values()).sort((a, b) => b.totalTokens - a.totalTokens),
+      byTool: Array.from(byToolMap.values())
+        .map((x) => ({ tool: x.tool, calls: x.calls, errors: x.errors, avgDurationMs: x.calls ? Math.round(x.durationSum / x.calls) : 0 }))
+        .sort((a, b) => b.calls - a.calls),
+      daily: Array.from(dailyMap.values()),
+    };
   }
 
   listSessions({ workspace } = {}) {
