@@ -378,6 +378,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 20px 0 14px;
   background: var(--color-panel);
 }
@@ -2458,6 +2459,10 @@
 .hero-cta-btn {
   margin-top: 4px;
   padding: 8px 16px;
+  max-width: 100%;
+  white-space: normal;
+  text-align: center;
+  line-height: 1.4;
   font-size: var(--text-ui-sm);
 }
 

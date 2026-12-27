@@ -619,7 +619,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({ client }) =>
                   data-testid="empty-configure-provider-btn"
                   onClick={() => openSettingsSection("providers")}
                 >
-                  配置模型服务（支持 OpenAI / Anthropic / DeepSeek / Ollama）
+                  配置模型服务（支持本地 Ollama / 云端 API）
                 </button>
               )}
               <div className="empty-hints">
